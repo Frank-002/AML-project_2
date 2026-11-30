@@ -9,7 +9,9 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+import numpy as np
 import torch
+from torch.nn.functional import max_pool2d
 from torchvision.transforms.functional import to_pil_image
 
 from gaussian_splatting.gaussian_renderer import render
@@ -18,8 +20,8 @@ from gaussian_splatting.scene.dataset_readers import readCamerasFromTransforms
 from gaussian_splatting.utils.camera_utils import loadCam
 from pose_estimation import checkpoint_path, load_render_settings
 from project_paths import project_path
-from .edits import (apply_burr, apply_lamella, apply_missing, apply_tint, select_patch, select_stain,
-                    surface_frame)
+from .edits import (apply_burr, apply_fringe, apply_lamella, apply_missing, apply_stain, find_edge, select_patch,
+                    select_stain, surface_frame)
 
 
 # Punti della superficie di Unicorn: gli stessi del primo prototipo, per il confronto prima/dopo.
@@ -27,24 +29,36 @@ STAIN_CENTERS = {
     "stain_001": (0.26, -0.17, -0.21),  # fianco
     "stain_002": (0.255, 0.295, 0.242),  # collo
 }
-# Tinte delle macchie reali del test set di MAD-Sim Unicorn: rapporto canale per canale fra il nucleo della
-# macchia (pixel ad almeno 2 px dal bordo della maschera) e la superficie attorno. Si parte dagli stessi
-# colori del test set, come concordato con il TA; la generalizzazione ad altri colori viene dopo.
-STAIN_TINTS = {
-    "rosso": (0.97, 0.32, 0.27),  # il più frequente: 18 immagini su 33
-    "blu": (0.30, 0.32, 0.96),
-    "verde": (0.28, 0.96, 0.28),
-    "giallo": (0.95, 0.81, 0.27),
+# Vernici delle macchie reali del test set di Unicorn: colore medio del nucleo delle macchie (pixel ad almeno
+# 2 px dal bordo della maschera). Le stesse vernici hanno lo stesso colore anche su Mallard, Owl e Cat, su
+# plastica grigia o nera. Si parte dai colori del test set, come concordato con il TA.
+STAIN_PAINTS = {
+    "rosso": (0.61, 0.20, 0.17),  # il più frequente: 18 immagini su 33
+    "blu": (0.19, 0.21, 0.62),
+    "verde": (0.18, 0.62, 0.18),
+    "giallo": (0.61, 0.52, 0.18),
 }
 STAIN_COLORS = {"stain_001": "rosso", "stain_002": "blu"}
 # Raggio con cui l'area mediana delle macchie sintetiche coincide con quella reale (circa 360 px).
 STAIN_RADIUS = 0.045
-VARIANT_IDS = (*STAIN_CENTERS, "missing_001", "burr_001", "burr_002")
+
+# Bave a frangia, tarate sulle bave reali di Unicorn (area mediana 690 px, compattezza 0.17, 2 pezzi):
+# la frangia copre dal 70% al 100% dello spigolo, con 20-35 punte per unità di lunghezza; la striscia di base
+# compare nel 30% dei casi ed è stretta, perché larga sembra un'asse.
+BURR_FRINGE = dict(cover=(0.7, 1.0), density=(20, 35), width=(0.020, 0.045), length=(0.05, 0.14), tilt=25,
+                   yaw=20, band_probability=0.3, band=(0.010, 0.025))
+# burr_003: frangia sullo spigolo esterno della zampa anteriore, dove stanno burr_001 e burr_002.
+BURR_003 = dict(point=(0.28, 0.43, -0.47), direction=(0.0, 1.0, 0.0), seed=3)
+# Nel test set reale le bave si vedono quasi sempre contro lo sfondo (91% delle maschere con almeno il 20%
+# di sfondo attorno) e raramente sono piccolissime (10° percentile 186 px): le altre viste non si tengono.
+MIN_BURR_AREA = 150
+MIN_BURR_BACKGROUND = 0.2
+VARIANT_IDS = (*STAIN_CENTERS, "missing_001", "burr_001", "burr_002", "burr_003")
 VIEWS = (92, 98, 100)
 # Un pixel entra nella maschera se le gaussiane del difetto ne coprono almeno il 10% (metodo della traccia:
 # difetto in bianco, resto della scena in nero). Scelta con compare_mask_rules sullo splat fine, 35 viste:
 # fra le soglie provate (0.5, 0.3, 0.2, 0.1), 0.1 è la più alta, cioè la maschera più stretta, che non lascia
-# fuori pixel visibilmente cambiati per nessuno dei tre tipi (mediana 0%); con 0.5 restavano fuori il 32% per
+# fuori pixel visibilmente cambiati per nessuno dei tre tipi (mediana 0%); con 0.5 restavano fuori il 37% per
 # le macchie e il 30% per le bave. Sulle macchie la maschera coincide con quella visibile (1% di pixel
 # invariati), come nelle maschere reali senza alone.
 MASK_COVERAGE = 0.1
@@ -123,6 +137,29 @@ def render_masks(splat, selected, cameras, pipeline, black):
     return {idx: values >= MASK_COVERAGE for idx, values in coverage.items()}
 
 
+def sample_fringe(rng, length, config=BURR_FRINGE):
+    """Parametri casuali di una bava a frangia su uno spigolo lungo `length` (formato di edits.apply_fringe)."""
+    cover = rng.uniform(*config["cover"]) * length
+    offset = rng.uniform(0, length - cover)
+    band = rng.uniform(*config["band"]) if rng.uniform() < config["band_probability"] else None
+    count = max(1, round(rng.uniform(*config["density"]) * cover))
+    # Punte distribuite in modo regolare lungo il tratto coperto, ciascuna spostata un po' a caso.
+    spikes = [dict(at=offset + cover * min(max((k + 0.5 + rng.uniform(-0.3, 0.3)) / count, 0), 1),
+                   width=rng.uniform(*config["width"]), length=rng.uniform(*config["length"]),
+                   tilt=rng.uniform(-config["tilt"], config["tilt"]), yaw=rng.uniform(-config["yaw"], config["yaw"]))
+              for k in range(count)]
+    return dict(offset=offset, cover=cover, band=band, spikes=spikes)
+
+
+def burr_visible(image, mask):
+    """Vero se la bava è abbastanza grande e sporge contro lo sfondo (anello di 3 px attorno alla maschera)."""
+    if mask.sum() < MIN_BURR_AREA:
+        return False
+    grown = max_pool2d(mask[None, None].float(), kernel_size=7, stride=1, padding=3)[0, 0] > 0
+    background = image.clamp(0, 1).min(dim=0).values > 0.95
+    return background[grown & ~mask].float().mean().item() >= MIN_BURR_BACKGROUND
+
+
 @torch.no_grad()
 def build_variant(clean, variant_id):
     """Costruisce una variante difettosa a partire dallo splat pulito.
@@ -153,13 +190,21 @@ def build_variant(clean, variant_id):
         # Le gaussiane aggiunte stanno in coda allo splat modificato.
         added = slice(len(clean.get_xyz), None)
         return "Burrs", edited, edited, added
+    if variant_id == "burr_003":
+        frame = surface_frame(clean, BURR_003["point"])
+        edge = find_edge(clean, frame, BURR_003["direction"])
+        if edge is None:
+            raise ValueError("burr_003: nessuno spigolo dritto e libero nella direzione indicata.")
+        start, end, outward = edge
+        fringe = sample_fringe(np.random.default_rng(BURR_003["seed"]), torch.linalg.vector_norm(end - start).item())
+        edited = apply_fringe(clean, start, end, outward, frame.normal, fringe)
+        return "Burrs", edited, edited, slice(len(clean.get_xyz), None)
     if variant_id in STAIN_CENTERS:
-        # Macchia appoggiata alla superficie: centro e normale vengono dalla superficie stimata,
-        # il colore della plastica viene moltiplicato per una tinta misurata sulle macchie reali.
+        # Macchia appoggiata alla superficie, con centro e normale presi dalla superficie stimata.
         frame = surface_frame(clean, STAIN_CENTERS[variant_id])
         selected = select_stain(clean, frame.center, frame.normal, STAIN_RADIUS)
-        tint = STAIN_TINTS[STAIN_COLORS[variant_id]]
-        return "Stains", apply_tint(clean, selected, tint), clean, selected
+        paint = STAIN_PAINTS[STAIN_COLORS[variant_id]]
+        return "Stains", apply_stain(clean, selected, paint), clean, selected
     raise ValueError(f"Variante sconosciuta: {variant_id}. Disponibili: {', '.join(VARIANT_IDS)}.")
 
 
@@ -193,7 +238,9 @@ def generate_defects(model_dir, data_dir, output_dir, variant_ids, splat_path=SP
                 defect = render(camera, edited, pipeline, background)["render"]
                 mask = masks[idx]
                 pixels = mask.sum().item()
-                if pixels:
+                # Le bave si tengono solo dove sono visibili come nel test set reale; gli altri difetti se non nascosti.
+                visible = burr_visible(defect, mask) if category == "Burrs" else pixels > 0
+                if visible:
                     image_dir = Path("test") / category
                     mask_dir = Path("ground_truth") / category
                     opposite_dir = Path("qualitative/occluded") / category
@@ -216,7 +263,7 @@ if __name__ == "__main__":
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--stain", choices=STAIN_CENTERS, help="genera solo una macchia")
     group.add_argument("--missing", choices=["missing_001"], help="genera solo il corno mancante")
-    group.add_argument("--burr", choices=["burr_001", "burr_002"], help="genera solo una bava sulla zampa")
+    group.add_argument("--burr", choices=["burr_001", "burr_002", "burr_003"], help="genera solo una bava sulla zampa")
     args = parser.parse_args()
     selected_id = args.stain or args.missing or args.burr
     generate_defects(

@@ -6,7 +6,7 @@ from typing import NamedTuple
 
 import torch
 
-from gaussian_splatting.utils.sh_utils import RGB2SH, SH2RGB
+from gaussian_splatting.utils.sh_utils import RGB2SH
 from utils_pose_est import matrix_to_quaternion
 
 
@@ -27,7 +27,11 @@ def select_patch(splat, center, radius):
 
 @torch.no_grad()
 def apply_stain(splat, selected, color):
-    """Restituisce una copia dello splat con la zona selezionata colorata in RGB [0, 1]."""
+    """Restituisce una copia dello splat con la zona selezionata coperta da una vernice RGB in [0, 1].
+
+    Il colore è assoluto, non relativo alla plastica sotto: nelle macchie reali di MAD-Sim la stessa vernice
+    ha lo stesso colore su pezzi grigi e neri (il rosso, per esempio, è circa (0.61, 0.20, 0.18) ovunque).
+    """
     rgb = splat.get_xyz.new_tensor(color)
     if rgb.shape != (3,) or not ((rgb >= 0) & (rgb <= 1)).all():
         raise ValueError("Il colore deve avere tre componenti RGB fra 0 e 1.")
@@ -137,28 +141,6 @@ def select_stain(splat, center, normal, radius, elongation=1.0, angle=0.0, waves
 
 
 @torch.no_grad()
-def apply_tint(splat, selected, tint):
-    """Restituisce una copia dello splat con il colore della zona selezionata moltiplicato per una tinta RGB.
-
-    Le macchie reali di MAD-Sim non sostituiscono il colore del pezzo: lo moltiplicano canale per canale
-    (un canale resta circa uguale, gli altri scendono a circa 0.3), quindi la luce e il colore della
-    plastica restano visibili sotto la macchia. Un colore piatto, come in apply_stain, li cancellerebbe.
-    """
-    tint = splat.get_xyz.new_tensor(tint)
-    if tint.shape != (3,) or not ((tint >= 0) & (tint <= 1)).all():
-        raise ValueError("La tinta deve avere tre componenti fra 0 e 1.")
-    if not selected.any():
-        raise ValueError("La zona da tingere non contiene gaussiane.")
-    stained = deepcopy(splat)
-    rgb = SH2RGB(splat._features_dc[selected, 0, :])
-    stained._features_dc[selected, 0, :] = RGB2SH((rgb * tint).clamp(0, 1))
-    # Moltiplicare il colore per la tinta in ogni direzione significa moltiplicare anche i coefficienti
-    # che dipendono dalla direzione. Per gli splat di grado 0 questo tensore è vuoto.
-    stained._features_rest[selected] *= tint
-    return stained
-
-
-@torch.no_grad()
 def apply_missing(splat, selected):
     """Nasconde le gaussiane selezionate su una copia dello splat."""
     if not selected.any():
@@ -207,14 +189,20 @@ def apply_burr(splat, selected, offset, base_width):
 
 
 @torch.no_grad()
-def apply_lamella(splat, selected, base_start, base_end, tip, thickness):
-    """Aggiunge una lamella triangolare ancorata al segmento tra base_start e base_end."""
+def apply_lamella(splat, selected, base_start, base_end, tip, thickness, rows=8):
+    """Aggiunge una lamella triangolare ancorata al segmento tra base_start e base_end.
+
+    La lamella è fatta di `rows` file di gaussiane piatte, da `rows` alla base a una in punta: più file
+    rendono i bordi più netti (le punte delle frange ne usano 12, perché sono piccole).
+    """
     xyz = splat.get_xyz
-    vertices = xyz.new_tensor((base_start, base_end, tip))
-    if vertices.shape != (3, 3) or not vertices.isfinite().all():
+    vertices = [torch.as_tensor(v, dtype=xyz.dtype, device=xyz.device) for v in (base_start, base_end, tip)]
+    if any(v.shape != (3,) or not v.isfinite().all() for v in vertices):
         raise ValueError("I tre vertici della lamella devono avere coordinate 3D finite.")
     if not math.isfinite(thickness) or thickness <= 0:
         raise ValueError("Lo spessore della lamella deve essere positivo e finito.")
+    if rows < 2:
+        raise ValueError("La lamella deve avere almeno due file di gaussiane.")
     donors = selected.nonzero(as_tuple=True)[0]
     if not len(donors):
         raise ValueError("La base della lamella non contiene gaussiane donatrici.")
@@ -231,7 +219,6 @@ def apply_lamella(splat, selected, base_start, base_end, tip, thickness):
     across = torch.cross(normal, along, dim=0)
     rotation = matrix_to_quaternion(torch.stack((along, across, normal), dim=1))
 
-    rows = 8
     height = torch.dot(tip - start, across)
     spacing = torch.stack((edge.norm(), height)) / (rows - 1)
     base_scale = torch.cat((0.8 * spacing, xyz.new_tensor([thickness])))
@@ -240,7 +227,7 @@ def apply_lamella(splat, selected, base_start, base_end, tip, thickness):
         fraction = row / (rows - 1)
         left = torch.lerp(start, tip, fraction)
         right = torch.lerp(end, tip, fraction)
-        count = rows - row  # otto gaussiane alla base, una in punta
+        count = rows - row  # `rows` gaussiane alla base, una in punta
         weights = torch.linspace(0, 1, count, device=xyz.device, dtype=xyz.dtype)[:, None]
         centers.append(torch.lerp(left, right, weights))
         scales.append((base_scale * (1 - 0.5 * fraction)).expand(count, 3))
@@ -253,3 +240,96 @@ def apply_lamella(splat, selected, base_start, base_end, tip, thickness):
     copies["_rotation"] = rotation.expand(len(centers), 4)
     copies["_scaling"] = torch.cat(scales).log()
     return _append_gaussians(splat, copies)
+
+
+def _rotate(vector, axis, degrees):
+    """Ruota `vector` attorno all'asse unitario `axis` (formula di Rodrigues)."""
+    angle = math.radians(degrees)
+    return (vector * math.cos(angle) + torch.linalg.cross(axis, vector) * math.sin(angle)
+            + axis * (axis @ vector) * (1 - math.cos(angle)))
+
+
+def _march(start, direction, opaque, step=0.003, reach=0.6, support=0.006):
+    """Ultimo punto con superficie (una gaussiana opaca entro `support`) camminando da `start`.
+
+    Restituisce None se la superficie non finisce entro `reach`.
+    """
+    probes = start + torch.arange(step, reach, step, device=start.device)[:, None] * direction
+    covered = torch.cat([torch.cdist(chunk, opaque).min(dim=1).values <= support for chunk in probes.split(256)])
+    gaps = (~covered).nonzero()
+    if not len(gaps):
+        return None
+    first_gap = int(gaps[0])
+    return start if first_gap == 0 else probes[first_gap - 1]
+
+
+@torch.no_grad()
+def find_edge(splat, frame, direction, spread=12, straightness=0.003, clearance=0.05, inset=0.004):
+    """Spigolo dritto della faccia di `frame`, cercato camminando nel piano lungo `direction`.
+
+    Restituisce (inizio, fine, uscita) oppure None. Inizio e fine sono gli estremi dello spigolo, appena
+    `inset` dentro la faccia; uscita è la direzione nel piano che va fuori dal pezzo. Si scartano i bordi
+    curvi (i bordi trovati a +-`spread` gradi devono essere allineati entro `straightness`) e gli angoli
+    concavi (oltre lo spigolo non devono esserci gaussiane per `clearance`), dove una bava non sporgerebbe.
+    """
+    opaque = splat.get_xyz[splat.get_opacity[:, 0] >= 0.5]
+    normal = frame.normal
+    direction = torch.as_tensor(direction, dtype=normal.dtype, device=normal.device)
+    direction = direction - (direction @ normal) * normal
+    direction = direction / direction.norm()
+    edge = _march(frame.center, direction, opaque)
+    left = _march(frame.center, _rotate(direction, normal, -spread), opaque)
+    right = _march(frame.center, _rotate(direction, normal, spread), opaque)
+    if edge is None or left is None or right is None or torch.linalg.vector_norm(right - left) < 1e-3:
+        return None
+    along = (right - left) / torch.linalg.vector_norm(right - left)
+    if torch.linalg.vector_norm((edge - left) - ((edge - left) @ along) * along) > straightness:
+        return None
+    along = along - (along @ normal) * normal
+    along = along / along.norm()
+    outward = torch.linalg.cross(along, normal)
+    outward = outward if outward @ direction > 0 else -outward
+    distances = torch.linspace(0.008, clearance, 12, device=normal.device)[:, None]
+    beyond = torch.cat([edge + distances * outward + lift * normal for lift in (-0.01, 0.0, 0.01)])
+    if (torch.cdist(beyond, opaque).min(dim=1).values <= 0.006).any():
+        return None
+    root = edge - outward * inset
+    start, end = _march(root, -along, opaque), _march(root, along, opaque)
+    return None if start is None or end is None else (start, end, outward)
+
+
+@torch.no_grad()
+def apply_fringe(splat, start, end, outward, normal, fringe, thickness=0.0016, rows=12):
+    """Aggiunge una bava a frangia lungo lo spigolo fra `start` e `end`, come le bave reali di MAD-Sim.
+
+    `fringe` contiene: "offset" e "cover", inizio e lunghezza del tratto coperto (distanze da `start`);
+    "band", larghezza della striscia di base oppure None; "spikes", punte con "at" (distanza da `start`),
+    "width", "length" e gli angoli "tilt" (fuori dal piano della faccia) e "yaw" (nel piano). Ogni punta e
+    la striscia (due triangoli) sono lamelle dello stesso materiale dello spigolo.
+    """
+    length = torch.linalg.vector_norm(end - start)
+    along = (end - start) / length
+    near_edge = torch.linalg.vector_norm(splat.get_xyz - (start + end) / 2, dim=1) <= length / 2 + 0.03
+    donors = near_edge & (splat.get_opacity[:, 0] >= 0.5)
+    if not donors.any():
+        raise ValueError("Attorno allo spigolo non ci sono gaussiane da cui prendere il colore.")
+    original_count = len(donors)
+
+    def add(edited, a, b, tip):
+        # Le gaussiane aggiunte in precedenza non fanno da donatrici: il colore viene sempre dal pezzo.
+        selected = torch.cat((donors, donors.new_zeros(len(edited.get_xyz) - original_count)))
+        return apply_lamella(edited, selected, a, b, tip, thickness, rows)
+
+    edited, root = splat, start
+    if fringe["band"] is not None:
+        a = start + along * fringe["offset"]
+        b = start + along * (fringe["offset"] + fringe["cover"])
+        a_out, b_out = a + outward * fringe["band"], b + outward * fringe["band"]
+        edited = add(add(edited, a, b, a_out), a_out, b_out, b)
+        root = start + outward * fringe["band"]  # le punte escono dal bordo esterno della striscia
+    for spike in fringe["spikes"]:
+        base = root + along * spike["at"]
+        tip_direction = _rotate(_rotate(outward, normal, spike["yaw"]), along, spike["tilt"])
+        half = along * spike["width"] / 2
+        edited = add(edited, base - half, base + half, base + tip_direction * spike["length"])
+    return edited
