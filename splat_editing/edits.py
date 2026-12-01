@@ -29,7 +29,7 @@ def select_patch(splat, center, radius):
 def apply_stain(splat, selected, color):
     """Restituisce una copia dello splat con la zona selezionata coperta da una vernice RGB in [0, 1].
 
-    Il colore è assoluto, non relativo alla plastica sotto: nelle macchie reali di MAD-Sim la stessa vernice
+    Il colore è assoluto, non relativo alla plastica sotto: nelle macchie del test set di MAD-Sim la stessa vernice
     ha lo stesso colore su pezzi grigi e neri (il rosso, per esempio, è circa (0.61, 0.20, 0.18) ovunque).
     """
     rgb = splat.get_xyz.new_tensor(color)
@@ -300,7 +300,7 @@ def find_edge(splat, frame, direction, spread=12, straightness=0.003, clearance=
 
 @torch.no_grad()
 def apply_fringe(splat, start, end, outward, normal, fringe, thickness=0.0016, rows=12):
-    """Aggiunge una bava a frangia lungo lo spigolo fra `start` e `end`, come le bave reali di MAD-Sim.
+    """Aggiunge una bava a frangia lungo lo spigolo fra `start` e `end`, come le bave del test set di MAD-Sim.
 
     `fringe` contiene: "offset" e "cover", inizio e lunghezza del tratto coperto (distanze da `start`);
     "band", larghezza della striscia di base oppure None; "spikes", punte con "at" (distanza da `start`),

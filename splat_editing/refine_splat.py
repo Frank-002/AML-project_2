@@ -2,7 +2,7 @@
 
 Lo splat della baseline rappresenta le facce piatte dei pezzi con poche gaussiane grandi: su Unicorn il 76%
 della superficie è coperto da gaussiane con scala massima oltre 0.03 unità (circa 9 px), grandi quanto una
-macchia reale intera. Su questa rappresentazione né ricolorare né aggiungere gaussiane produce difetti nitidi
+macchia intera del test set. Su questa rappresentazione né ricolorare né aggiungere gaussiane produce difetti nitidi
 della dimensione di quelli di MAD. Lo script:
 
 1. divide le gaussiane con scala massima oltre un limite usando la stessa operazione della densificazione di
@@ -45,7 +45,7 @@ OUTPUT_RESULTS = "results_finer_0"
 SOURCE_ITERATION = 30000
 
 # Limite sulla scala: circa 1.5 px alla distanza delle camere di training, cioè la larghezza del bordo
-# delle macchie reali di MAD-Sim (1-2 px).
+# delle macchie del test set di MAD-Sim (1-2 px).
 MAX_SCALE = 0.005
 ITERATIONS = 5000
 DENSIFY_UNTIL = 3000

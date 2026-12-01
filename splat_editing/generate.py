@@ -6,6 +6,7 @@ Esempi: python -m splat_editing.generate (tutte le varianti); python -m splat_ed
 import argparse
 from filecmp import cmp
 import json
+import math
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -29,7 +30,7 @@ STAIN_CENTERS = {
     "stain_001": (0.26, -0.17, -0.21),  # fianco
     "stain_002": (0.255, 0.295, 0.242),  # collo
 }
-# Vernici delle macchie reali del test set di Unicorn: colore medio del nucleo delle macchie (pixel ad almeno
+# Vernici delle macchie del test set di MAD-Sim per Unicorn: colore medio del nucleo delle macchie (pixel ad almeno
 # 2 px dal bordo della maschera). Le stesse vernici hanno lo stesso colore anche su Mallard, Owl e Cat, su
 # plastica grigia o nera. Si parte dai colori del test set, come concordato con il TA.
 STAIN_PAINTS = {
@@ -39,17 +40,25 @@ STAIN_PAINTS = {
     "giallo": (0.61, 0.52, 0.18),
 }
 STAIN_COLORS = {"stain_001": "rosso", "stain_002": "blu"}
-# Raggio con cui l'area mediana delle macchie sintetiche coincide con quella reale (circa 360 px).
+# Raggio con cui l'area mediana delle macchie sintetiche coincide con quella del test set (circa 360 px).
 STAIN_RADIUS = 0.045
+# Forma casuale delle macchie (formato di sample_stain), tarata su Unicorn: raggio, rapporto fra i semiassi e
+# ampiezza massima delle onde sul contorno. calibrate.py la adatta a ogni oggetto (raggio e allungamento).
+STAIN_SHAPE = dict(radius=(0.028, 0.06), elongation=(1.0, 2.0), wave=0.08)
 
-# Bave a frangia, tarate sulle bave reali di Unicorn (area mediana 690 px, compattezza 0.17, 2 pezzi):
+# Bave a frangia, tarate sulle bave del test set di Unicorn (area mediana 690 px, compattezza 0.17, 2 pezzi):
 # la frangia copre dal 70% al 100% dello spigolo, con 20-35 punte per unità di lunghezza; la striscia di base
 # compare nel 30% dei casi ed è stretta, perché larga sembra un'asse.
 BURR_FRINGE = dict(cover=(0.7, 1.0), density=(20, 35), width=(0.020, 0.045), length=(0.05, 0.14), tilt=25,
                    yaw=20, band_probability=0.3, band=(0.010, 0.025))
+# Bave a lobo, come quelle del test set di Mallard, Owl e Cat: un lembo pieno a mezzaluna con il bordo dentellato.
+# Sono punte larghe e fitte che si sovrappongono, più lunghe al centro del tratto (profilo ad arco); con punte
+# strette restavano spazi a V e la forma era un pettine (compattezza 0.11-0.19 contro 0.26-0.31 del test set).
+BURR_LOBE = dict(cover=(0.5, 0.9), density=(50, 70), width=(0.05, 0.09), length=(0.04, 0.10), tilt=8, yaw=8,
+                 band_probability=0.0, band=(0.010, 0.025), arch=True)
 # burr_003: frangia sullo spigolo esterno della zampa anteriore, dove stanno burr_001 e burr_002.
 BURR_003 = dict(point=(0.28, 0.43, -0.47), direction=(0.0, 1.0, 0.0), seed=3)
-# Nel test set reale le bave si vedono quasi sempre contro lo sfondo (91% delle maschere con almeno il 20%
+# Nel test set di MAD-Sim le bave si vedono quasi sempre contro lo sfondo (91% delle maschere con almeno il 20%
 # di sfondo attorno) e raramente sono piccolissime (10° percentile 186 px): le altre viste non si tengono.
 MIN_BURR_AREA = 150
 MIN_BURR_BACKGROUND = 0.2
@@ -60,7 +69,7 @@ VIEWS = (92, 98, 100)
 # fra le soglie provate (0.5, 0.3, 0.2, 0.1), 0.1 è la più alta, cioè la maschera più stretta, che non lascia
 # fuori pixel visibilmente cambiati per nessuno dei tre tipi (mediana 0%); con 0.5 restavano fuori il 37% per
 # le macchie e il 30% per le bave. Sulle macchie la maschera coincide con quella visibile (1% di pixel
-# invariati), come nelle maschere reali senza alone.
+# invariati), come nelle maschere del test set, senza alone.
 MASK_COVERAGE = 0.1
 
 # Percorsi predefiniti. Dalla cartella della baseline (seed 0) si leggono solo le impostazioni di render;
@@ -137,17 +146,32 @@ def render_masks(splat, selected, cameras, pipeline, black):
     return {idx: values >= MASK_COVERAGE for idx, values in coverage.items()}
 
 
+def sample_stain(rng, shape=STAIN_SHAPE):
+    """Parametri casuali di una macchia: raggio, allungamento, angolo e onde di edits.select_stain."""
+    return dict(radius=rng.uniform(*shape["radius"]), elongation=rng.uniform(*shape["elongation"]),
+                angle=rng.uniform(0, math.pi),
+                waves=[(k, rng.uniform(0, shape["wave"]), rng.uniform(0, 2 * math.pi)) for k in (2, 3, 4)])
+
+
 def sample_fringe(rng, length, config=BURR_FRINGE):
-    """Parametri casuali di una bava a frangia su uno spigolo lungo `length` (formato di edits.apply_fringe)."""
+    """Parametri casuali di una bava su uno spigolo lungo `length` (formato di edits.apply_fringe).
+
+    Con config["arch"] le punte sono più lunghe al centro del tratto coperto (bava a lobo).
+    """
     cover = rng.uniform(*config["cover"]) * length
     offset = rng.uniform(0, length - cover)
     band = rng.uniform(*config["band"]) if rng.uniform() < config["band_probability"] else None
     count = max(1, round(rng.uniform(*config["density"]) * cover))
-    # Punte distribuite in modo regolare lungo il tratto coperto, ciascuna spostata un po' a caso.
-    spikes = [dict(at=offset + cover * min(max((k + 0.5 + rng.uniform(-0.3, 0.3)) / count, 0), 1),
-                   width=rng.uniform(*config["width"]), length=rng.uniform(*config["length"]),
-                   tilt=rng.uniform(-config["tilt"], config["tilt"]), yaw=rng.uniform(-config["yaw"], config["yaw"]))
-              for k in range(count)]
+    spikes = []
+    for k in range(count):
+        # Punte distribuite in modo regolare lungo il tratto coperto, ciascuna spostata un po' a caso.
+        position = min(max((k + 0.5 + rng.uniform(-0.3, 0.3)) / count, 0), 1)
+        # Arco: lunghezza proporzionale a sin(pi * posizione), senza scendere sotto il 15% agli estremi.
+        profile = max(math.sin(math.pi * position), 0.15) if config.get("arch") else 1.0
+        spikes.append(dict(at=offset + cover * position, width=rng.uniform(*config["width"]),
+                           length=rng.uniform(*config["length"]) * profile,
+                           tilt=rng.uniform(-config["tilt"], config["tilt"]),
+                           yaw=rng.uniform(-config["yaw"], config["yaw"])))
     return dict(offset=offset, cover=cover, band=band, spikes=spikes)
 
 
@@ -238,7 +262,7 @@ def generate_defects(model_dir, data_dir, output_dir, variant_ids, splat_path=SP
                 defect = render(camera, edited, pipeline, background)["render"]
                 mask = masks[idx]
                 pixels = mask.sum().item()
-                # Le bave si tengono solo dove sono visibili come nel test set reale; gli altri difetti se non nascosti.
+                # Le bave si tengono solo dove sono visibili come nel test set di MAD-Sim; gli altri difetti se non nascosti.
                 visible = burr_visible(defect, mask) if category == "Burrs" else pixels > 0
                 if visible:
                     image_dir = Path("test") / category
