@@ -2,16 +2,16 @@
 
 How to run [Frank-002/AML-project_2](https://github.com/Frank-002/AML-project_2) (SplatPose + team scripts) on Google Colab, from scratch.
 
-- **Notebook:** [`team_setup.ipynb`](team_setup.ipynb). Upload it to Colab with **File → Upload notebook**.
-- **Tested:** 2026-11-23, Colab Pro, Tesla T4, Python 3.13, PyTorch 2.14.1+cu130.
+- **Notebook:** [`splatpose_colab.ipynb`](splatpose_colab.ipynb). Upload it to Colab with **File → Upload notebook**.
+- **Tested:** Colab Pro, Python 3.13. Full run (setup, training, scoring) on an L4 on 2026-12-16; an earlier version on a T4 on 2026-11-23 with PyTorch 2.14.1+cu130.
 
-The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11.8. Colab has much newer software, so **four small fixes** are needed (see [Changes to the team code](#changes-to-the-team-code)). The notebook applies them automatically.
+The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11.8. Colab has much newer software, so **five small fixes** are needed (see [Changes to the team code](#changes-to-the-team-code)). The notebook applies them automatically.
 
 ---
 
 ## 1. Before starting
 
-1. **Runtime → Change runtime type → GPU.** A T4 works; an L4 or A100 is 2–4× faster. Then click **Save**, then **Connect**.
+1. **Runtime → Change runtime type → L4 GPU** (recommended; T4 and A100 also work). Then click **Save**, then **Connect**.
 2. Make sure you have about **4 GB free in Google Drive**. Everything is stored in `MyDrive/AML-project_2`, so it survives disconnects.
 3. Run the cells **one at a time, top to bottom**, with ▶ or Shift + Enter. Every cell skips work that's already done, so running a cell twice is safe.
 
@@ -30,8 +30,13 @@ The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11
 | 9 | Run SplatPose (`run_baseline.py`). Set `CLASSES` and `SEEDS` at the top | ✅ | continues |
 | 10 | Show the end of the newest log (when Cell 9 fails) | if needed | if needed |
 | 11 | Show the results table | at the end | at the end |
+| 12 | Part 2: load the trained Unicorn | after Cell 9 | after Cells 1–6 |
+| 13 | Show the healthy toy from a chosen camera, to pick a point | repeat freely | repeat freely |
+| 14 | Create a stain or a missing part at that point; show healthy, defect and mask | repeat freely | repeat freely |
 
-**After a disconnect:** run Cells 1–6, then Cell 9 again. Colab gives you a new machine, so the Drive mount, installed packages and environment variables are lost; the files on Drive are kept.
+Cells 12–14 only display the images; they don't save any files or change the trained model on Drive.
+
+**After a disconnect or a change of GPU type:** run Cells 1–6, then Cell 9 again. Colab gives you a new machine, so the Drive mount, installed packages and environment variables are lost; the files on Drive are kept.
 
 ## 3. What gets installed
 
@@ -60,7 +65,7 @@ No paths need to be changed: `project_paths.py` finds everything relative to the
 
 ## 5. Changes to the team code
 
-The notebook makes these changes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes changes 2 and 3 before each `git pull`, so updating never conflicts, and Cell 4 applies them again.
+The notebook makes these changes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes changes 2, 3 and 5 before each `git pull`, so updating never conflicts, and Cell 4 applies them again.
 
 ### Change 1: `#include <cstdint>` in the rasterizer
 
@@ -98,19 +103,28 @@ The notebook makes these changes **only in the Colab copy on Drive**. Don't comm
 - **Why:** since PyTorch 2.6, `torch.load` loads only plain weights by default (`weights_only=True`), as a security measure. The code loads checkpoints with `torch.load(...)` in `utils_pose_est.py`, `coarse_pose.py`, `models/backbones/efficientnet/utils.py` and `gaussian_splatting/train.py`. This setting restores the PyTorch 2.0 behaviour. The checkpoints come from the official LoFTR/OmniposeAD and EfficientNet sources.
 - **Note:** we set this before every run, so we haven't tested whether the run fails without it.
 
+### Change 5: training images as unsigned bytes
+
+- **File:** `gaussian_splatting/scene/dataset_readers.py`, line 210
+- **Before:** `np.array(arr*255.0, dtype=np.byte)`
+- **After:** `np.array(arr*255.0, dtype=np.uint8)`
+- **Error without it:** training stops while loading the images with `TypeError: Cannot handle this data type: (1, 1, 3), |i1`. Runs whose splat is already trained skip this step, so they don't show the error.
+- **Why:** newer Pillow versions reject signed bytes for RGB images. On the 210 Unicorn training images, both versions give identical pixels.
+
 ### Suggested permanent fixes for the repository
 
-Changes 2 and 3 also work on Windows with the old versions, so they could be committed to the team repo. Adding `loguru` to `requirements_2.txt` would complete the list. Change 1 is in a submodule (the official 3DGS rasterizer), so it's better kept as a Colab step.
+Changes 2, 3 and 5 also work with the old versions, so they could be committed to the team repo. Adding `loguru` to `requirements_2.txt` would complete the list. Change 1 is in a submodule (the official 3DGS rasterizer), so it's better kept as a Colab step.
 
 ## 6. Running experiments (Cell 9)
 
 ```python
 CLASSES = "02Unicorn"          # e.g. "02Unicorn 03Mallard 07Owl 16Cat"
-SEEDS = "0"                    # e.g. "0 1 2 3 4"
+SEEDS = "0 1"                  # e.g. "0 1 2 3 4"; finished seeds are skipped
 !python run_baseline.py -c {CLASSES} -seeds {SEEDS} -out results/colab_baseline_results.csv
 ```
 
 - `-out results/colab_baseline_results.csv` keeps the team's `results/baseline_results.csv` from being overwritten.
+- **Time on an L4:** 24 min 51 s for Unicorn seed 1, with the LoFTR matches already computed.
 - **Time on a T4, first toy and seed:** about 1.5–2.5 h.
   - LoFTR matches for the rough pose are computed once per toy and reused.
   - The 3DGS training (30,000 iterations) runs once per toy and seed.
@@ -134,18 +148,20 @@ SEEDS = "0"                    # e.g. "0 1 2 3 4"
 | `No module named 'loguru'` | Not in the requirements | `pip install loguru` (Cell 5) |
 | Cell 8 does nothing; `MAD-Sim_3dgs/02Unicorn` is missing | A half-made `MAD-Sim_3dgs` folder fooled the folder check | The new Cell 8 checks the last toy; or `rm -rf MAD-Sim_3dgs` and run it again |
 | `y_true takes value in {0, 255}` | New torchvision scales the masks | Change 3 |
+| `Cannot handle this data type: (1, 1, 3), \|i1` | New Pillow rejects signed bytes | Change 5 |
 
 ## 8. Results
 
-Unicorn, seed 0:
+Unicorn:
 
 | | Image AUROC | Pixel AUROC | AUPRO |
 |---|---:|---:|---:|
-| Colab (T4, PyTorch 2.14), 2026-11-23 | 95.99 | 99.59 | 95.35 |
-| Team PC (RTX 4070 SUPER, PyTorch 2.0.1) | 98.60 | 99.59 | 95.34 |
+| Colab seed 0 (T4), 2026-11-23 | 95.99 | 99.59 | 95.35 |
+| Colab seed 1 (L4), 2026-12-16 | 99.05 | 99.59 | 95.43 |
+| Team PC, seed 0 (RTX 4070 SUPER, PyTorch 2.0.1) | 98.60 | 99.59 | 95.34 |
 | Team PC, mean of 5 seeds | 98.3 ± 0.4 | 99.6 | n/a |
 | Paper (SplatPose, Table 1/2) | 97.9 | 99.6 | n/a |
 
-- The pixel-level metrics match. The image-level AUROC is 2.6 points lower on Colab.
+- The pixel-level metrics match. The image-level AUROC on Colab was 2.6 points lower than the team PC for seed 0, but above the team mean for seed 1.
 - The image score is the **maximum** of the anomaly map, so a few bright pixels in a good image can change it.
-- The cause hasn't been checked yet. Candidates are the library versions, the GPU, and pose refinement on a few images. More seeds would tell.
+- Two runs on different GPUs are too few to say whether Colab differs from the team PC. More seeds would tell.
