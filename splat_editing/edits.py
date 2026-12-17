@@ -167,7 +167,14 @@ def cut_at_face(splat, selected, face_point, piece_point, radius=0.03, gap=0.003
     xyz = splat.get_xyz
     face_point = torch.as_tensor(face_point, dtype=xyz.dtype, device=xyz.device)
     piece_point = torch.as_tensor(piece_point, dtype=xyz.dtype, device=xyz.device)
-    near = (splat.get_opacity[:, 0] >= min_opacity) & (torch.linalg.vector_norm(xyz - face_point, dim=1) <= radius)
+    # Sullo splat della baseline le gaussiane sono grandi e distanti fra loro: se entro `radius` se ne
+    # trovano meno di 20, il raggio si raddoppia (fino a 4 volte).
+    opaque = splat.get_opacity[:, 0] >= min_opacity
+    distance = torch.linalg.vector_norm(xyz - face_point, dim=1)
+    limit = 4 * radius
+    while (opaque & (distance <= radius)).sum() < 20 and radius < limit:
+        radius *= 2
+    near = opaque & (distance <= radius)
     if near.sum() < 20:
         raise ValueError("Troppo poche gaussiane attorno al punto della faccia: sceglilo sulla superficie dell'oggetto.")
     points = xyz[near]
