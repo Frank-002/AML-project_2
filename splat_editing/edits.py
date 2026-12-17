@@ -154,6 +154,22 @@ def apply_missing(splat, selected):
 
 
 @torch.no_grad()
+def select_sphere(splat, center, radius, reach=2.0):
+    """Seleziona le gaussiane che entrano nella sfera, non solo quelle con il centro dentro.
+
+    Una gaussiana entra se il centro dista meno di radius + reach * (scala massima): con reach=2 conta
+    l'ellissoide a 2 deviazioni standard. Sullo splat della baseline le gaussiane allungate di un pezzo
+    possono avere il centro appena fuori dalla sfera: lasciate al loro posto, dopo la rimozione resta
+    un'ombra del pezzo. L'allungamento si limita a `radius`, perché poche gaussiane enormi non portino
+    via parti lontane. Con reach=0 è la sfera dei soli centri.
+    """
+    xyz = splat.get_xyz
+    center = torch.as_tensor(center, dtype=xyz.dtype, device=xyz.device)
+    extent = (reach * splat.get_scaling.max(dim=1).values).clamp(max=radius)
+    return torch.linalg.vector_norm(xyz - center, dim=1) < radius + extent
+
+
+@torch.no_grad()
 def cut_at_face(splat, selected, face_point, piece_point, radius=0.03, gap=0.003, min_opacity=0.5):
     """Restringe la selezione a ciò che sta dal lato del pezzo rispetto alla faccia su cui il pezzo è appoggiato.
 
@@ -195,7 +211,8 @@ def cut_at_face(splat, selected, face_point, piece_point, radius=0.03, gap=0.003
 
 
 @torch.no_grad()
-def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness=0.0008, min_opacity=0.5):
+def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness=0.0008, min_opacity=0.5,
+                         color="average"):
     """Come apply_missing, ma chiude il buco con un "coperchio" piatto, così non si vede attraverso l'oggetto.
 
     Lo splat contiene solo le superfici viste dalle camere: dove il pezzo tolto toccava il resto dell'oggetto
@@ -207,8 +224,10 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     3. impronta: le gaussiane del pezzo tolto entro `contact` dal piano, proiettate sul piano (la sezione
        con cui il pezzo toccava l'oggetto);
     4. coperchio: una griglia di passo `spacing` sull'impronta, allargata di 1.5 passi per sovrapporsi al
-       bordo, con una gaussiana piatta (spessore `thickness`) per punto. Colore della gaussiana del bordo
-       più vicina, opacità 0.99.
+       bordo, con una gaussiana piatta (spessore `thickness`) per punto, opacità 0.99. Con color="average"
+       tutte le gaussiane hanno il colore mediano del bordo (un grigio uniforme: copiare la gaussiana più
+       vicina dava un coperchio a chiazze, con un anello visibile); con color="nearest" quello della
+       gaussiana del bordo più vicina.
 
     Pensato per pezzi che sporgono e si appoggiano su una faccia piana. Se il bordo non è piano (pezzo
     incastrato fra due facce) il coperchio può sporgere: si avvisa con un warning.
@@ -273,13 +292,21 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     grid = grid[inside]
     centers = center + grid[:, :1] * first + grid[:, 1:] * second
 
-    nearest = rim[torch.cat([torch.cdist(chunk, points).argmin(dim=1) for chunk in centers.split(1024)])]
+    if color == "average":
+        # Mediana e non media: una gaussiana del bordo di colore anomalo non cambia il coperchio.
+        dc = splat._features_dc[rim].median(dim=0, keepdim=True).values.expand(len(centers), -1, -1)
+        rest = splat._features_rest[rim].median(dim=0, keepdim=True).values.expand(len(centers), -1, -1)
+    elif color == "nearest":
+        nearest = rim[torch.cat([torch.cdist(chunk, points).argmin(dim=1) for chunk in centers.split(1024)])]
+        dc, rest = splat._features_dc[nearest], splat._features_rest[nearest]
+    else:
+        raise ValueError(f"Colore del coperchio sconosciuto: {color}. Disponibili: average, nearest.")
     rotation = matrix_to_quaternion(torch.stack((first, second, normal), dim=1))
     scale = xyz.new_tensor((0.7 * spacing, 0.7 * spacing, thickness))
     lid = {
         "_xyz": centers,
-        "_features_dc": splat._features_dc[nearest],
-        "_features_rest": splat._features_rest[nearest],
+        "_features_dc": dc,
+        "_features_rest": rest,
         # Il PLY memorizza il logit dell'opacità e il logaritmo della scala.
         "_opacity": xyz.new_full((len(centers), 1), math.log(0.99 / 0.01)),
         "_rotation": rotation.expand(len(centers), 4),
