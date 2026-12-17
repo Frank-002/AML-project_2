@@ -7,6 +7,11 @@ Si usano dopo la Cella 14 del notebook (colab/splatpose_colab.ipynb), che crea i
     preview.free_view(shown, info, focus=center)                       # camera libera: girare, zoom, spostare il punto
     preview.download_ply(shown, f"/content/unicorn_{DEFECT}.ply")      # file 3D per SuperSplat
 
+Per guardare da vicino un altro punto dell'oggetto, lo si sceglie in un'immagine come nella Cella 13:
+
+    spot = preview.pick_point(shown, info, view=50, x=200, y=150)
+    preview.free_view(shown, info, focus=spot)
+
 Le funzioni non modificano gli splat che ricevono.
 """
 
@@ -107,6 +112,30 @@ def closeups(splat, shown, chosen, transforms, color0, opac0, title="defect", vi
             a.set_title(f"view {v}: {name}")
     plt.tight_layout()
     plt.show()
+
+
+@torch.no_grad()
+def pick_point(splat, transforms, view, x, y, size=400):
+    """Punto 3D della superficie visibile nel pixel (x, y) della camera di training `view`.
+
+    Stessa regola della Cella 14: fra le gaussiane opache che cadono entro 6 pixel si prende la più vicina
+    alla camera. Mostra la vista con il punto segnato, per controllare di aver preso il posto giusto.
+    """
+    camera = camera_from_c2w(transforms["frames"][view]["transform_matrix"], transforms["camera_angle_x"], size)
+    xyz = splat.get_xyz
+    p = torch.cat([xyz, torch.ones_like(xyz[:, :1])], 1) @ camera.full_proj_transform
+    pixels = (p[:, :2] / p[:, 3:] + 1) / 2 * size
+    near = ((pixels - torch.tensor([x, y], device=xyz.device)).norm(dim=1) < 6) & (p[:, 3] > 0) \
+        & (splat.get_opacity[:, 0] > 0.5)
+    if not near.any():
+        raise ValueError(f"Nessuna gaussiana nel pixel ({x}, {y}) della vista {view}: scegli un punto sull'oggetto.")
+    point = xyz[torch.where(near, p[:, 3], torch.inf).argmin()].detach()
+    plt.figure(figsize=(5, 5))
+    plt.imshow(draw(splat, camera))
+    plt.plot(x, y, "r+", markersize=20, markeredgewidth=2)
+    plt.title("view {}: x={:.2f}  y={:.2f}  z={:.2f}".format(view, *point.tolist()))
+    plt.show()
+    return point
 
 
 def free_view(splat, transforms, focus=None, size=400):
