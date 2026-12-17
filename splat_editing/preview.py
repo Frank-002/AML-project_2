@@ -4,7 +4,7 @@ Si usano dopo la Cella 14 del notebook (colab/splatpose_colab.ipynb), che crea i
 
     from splat_editing import preview
     preview.closeups(g, shown, chosen, info, color0, opac0, DEFECT)   # primi piani dalle viste migliori
-    preview.free_view(shown, info, focus=center)                       # camera libera con i cursori
+    preview.free_view(shown, info, focus=center)                       # camera libera: girare, zoom, spostare il punto
     preview.download_ply(shown, f"/content/unicorn_{DEFECT}.ply")      # file 3D per SuperSplat
 
 Le funzioni non modificano gli splat che ricevono.
@@ -110,29 +110,35 @@ def closeups(splat, shown, chosen, transforms, color0, opac0, title="defect", vi
 
 
 def free_view(splat, transforms, focus=None, size=400):
-    """Camera libera con i cursori: girare (azimuth, elevation), avvicinarsi (zoom) e spostarsi (left_right, up_down).
+    """Camera libera con i cursori: girare (azimuth, elevation), avvicinarsi (zoom) e spostare in 3D il punto
+    attorno a cui si gira (move_x, move_y, move_z, nelle coordinate dell'oggetto, con z in alto).
 
-    Con focus_on_defect la camera gira attorno a `focus` (per esempio il punto scelto nella Cella 14)
-    invece che attorno al centro dell'oggetto.
+    Il punto di partenza è il centro dell'oggetto oppure, con focus_on_defect, `focus` (per esempio il punto
+    scelto nella Cella 14). Il titolo mostra le coordinate del punto attorno a cui si gira.
     """
     from ipywidgets import Checkbox, FloatSlider, interact
 
-    toy_center = splat.get_xyz.detach().median(dim=0).values.cpu().numpy()
+    xyz = splat.get_xyz.detach()
+    toy_center = xyz.median(dim=0).values.cpu().numpy()
     focus_point = toy_center if focus is None else _to_numpy(focus)
+    # Metà dell'ingombro dell'oggetto (senza le gaussiane isolate più lontane): l'escursione dei cursori.
+    reach = float((xyz.quantile(0.98, dim=0) - xyz.quantile(0.02, dim=0)).max().item()) / 2
     distance = _camera_distance(transforms, toy_center)
     fov = transforms["camera_angle_x"]
 
     def slider(value, low, high, step):
         return FloatSlider(value=value, min=low, max=high, step=step, continuous_update=True)
 
+    move = round(reach, 2)
     @interact(azimuth=slider(30, 0, 360, 5), elevation=slider(20, -85, 85, 5), zoom=slider(1.0, 0.5, 6.0, 0.1),
-              left_right=slider(0, -0.5, 0.5, 0.01), up_down=slider(0, -0.5, 0.5, 0.01),
-              focus_on_defect=Checkbox(value=focus is not None))
-    def show(azimuth, elevation, zoom, left_right, up_down, focus_on_defect):
-        target = focus_point if focus_on_defect else toy_center
-        c2w = orbit_c2w(target, distance / zoom, azimuth, elevation, left_right * zoom, up_down * zoom)
+              move_x=slider(0, -move, move, 0.01), move_y=slider(0, -move, move, 0.01),
+              move_z=slider(0, -move, move, 0.01), focus_on_defect=Checkbox(value=focus is not None))
+    def show(azimuth, elevation, zoom, move_x, move_y, move_z, focus_on_defect):
+        target = (focus_point if focus_on_defect else toy_center) + np.array([move_x, move_y, move_z])
+        c2w = orbit_c2w(target, distance / zoom, azimuth, elevation)
         plt.figure(figsize=(6, 6))
         plt.imshow(draw(splat, camera_from_c2w(c2w, fov, size)))
+        plt.title("turning around x={:.2f}  y={:.2f}  z={:.2f}".format(*target))
         plt.axis("off")
         plt.show()
 
