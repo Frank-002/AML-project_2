@@ -5,6 +5,7 @@ import math
 from typing import NamedTuple
 import warnings
 
+from scipy.spatial import Delaunay, QhullError
 import torch
 
 from gaussian_splatting.utils.sh_utils import RGB2SH
@@ -179,12 +180,17 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     if not len(removed):
         raise ValueError("La parte da rimuovere non contiene gaussiane opache.")
 
-    # 1. Bordo: si cercano solo le gaussiane nella scatola del pezzo allargata di `contact`, per velocità.
-    low, high = removed.min(dim=0).values - contact, removed.max(dim=0).values + contact
+    # 1. Bordo: si cercano solo le gaussiane nella scatola del pezzo allargata, per velocità. Sullo splat della
+    # baseline le gaussiane sono grandi e distanti fra loro: se entro `contact` se ne trovano meno di 20,
+    # la distanza si raddoppia (fino a 8 volte).
+    reach = 8 * contact
+    low, high = removed.min(dim=0).values - reach, removed.max(dim=0).values + reach
     nearby = (~selected & opaque & ((xyz >= low) & (xyz <= high)).all(dim=1)).nonzero(as_tuple=True)[0]
     if not len(nearby):
         raise ValueError("Attorno alla parte rimossa non c'è altra superficie: non serve un coperchio.")
     gap = torch.cat([torch.cdist(chunk, removed).min(dim=1).values for chunk in xyz[nearby].split(1024)])
+    while (gap <= contact).sum() < 20 and contact < reach:
+        contact *= 2
     rim = nearby[gap <= contact]
     if len(rim) < 20:
         raise ValueError("Troppo poche gaussiane attorno al buco per stimare il piano del coperchio.")
@@ -209,13 +215,20 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
         raise ValueError("Il pezzo rimosso non tocca il piano del bordo: il coperchio non avrebbe impronta.")
     footprint = torch.stack((footprint @ first, footprint @ second), dim=1)
 
-    # 4. Griglia sull'impronta allargata.
+    # 4. Griglia sull'impronta, con un piccolo margine per sovrapporsi al bordo. L'interno è l'inviluppo
+    # convesso dei centri: sullo splat della baseline i centri sono distanti fra loro e la sola distanza dai
+    # centri lascerebbe il coperchio a buchi.
     margin = 1.5 * spacing
     low2, high2 = footprint.min(dim=0).values - margin, footprint.max(dim=0).values + margin
     grid_u = torch.arange(low2[0].item(), high2[0].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
     grid_v = torch.arange(low2[1].item(), high2[1].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
     grid = torch.cartesian_prod(grid_u, grid_v)
     inside = torch.cat([torch.cdist(chunk, footprint).min(dim=1).values <= margin for chunk in grid.split(1024)])
+    try:
+        hull = Delaunay(footprint.cpu().numpy())
+        inside |= torch.as_tensor(hull.find_simplex(grid.cpu().numpy()) >= 0, device=xyz.device)
+    except (QhullError, ValueError):
+        pass  # impronta di pochi punti o allineati: resta la sola distanza dai centri
     grid = grid[inside]
     centers = center + grid[:, :1] * first + grid[:, 1:] * second
 
