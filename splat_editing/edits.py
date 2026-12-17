@@ -3,6 +3,7 @@
 from copy import deepcopy
 import math
 from typing import NamedTuple
+import warnings
 
 import torch
 
@@ -149,6 +150,88 @@ def apply_missing(splat, selected):
     # Il modello memorizza il logit dell'opacità: sigmoid(-inf) = 0.
     edited._opacity[selected] = -torch.inf
     return edited
+
+
+@torch.no_grad()
+def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness=0.0008, min_opacity=0.5):
+    """Come apply_missing, ma chiude il buco con un "coperchio" piatto, così non si vede attraverso l'oggetto.
+
+    Lo splat contiene solo le superfici viste dalle camere: dove il pezzo tolto toccava il resto dell'oggetto
+    non c'è nulla, e dopo la rimozione si vede dentro. I pezzi LEGO si appoggiano su facce piane, quindi il
+    coperchio è un piano:
+
+    1. bordo: le gaussiane opache rimaste entro `contact` dal pezzo tolto (la superficie attorno al buco);
+    2. piano: centro e normale dei centri del bordo (PCA, come in surface_frame);
+    3. impronta: le gaussiane del pezzo tolto entro `contact` dal piano, proiettate sul piano (la sezione
+       con cui il pezzo toccava l'oggetto);
+    4. coperchio: una griglia di passo `spacing` sull'impronta, allargata di 1.5 passi per sovrapporsi al
+       bordo, con una gaussiana piatta (spessore `thickness`) per punto. Colore della gaussiana del bordo
+       più vicina, opacità 0.99.
+
+    Pensato per pezzi che sporgono e si appoggiano su una faccia piana. Se il bordo non è piano (pezzo
+    incastrato fra due facce) il coperchio può sporgere: si avvisa con un warning.
+    """
+    if not selected.any():
+        raise ValueError("La parte da rimuovere non contiene gaussiane.")
+    xyz = splat.get_xyz
+    opaque = splat.get_opacity[:, 0] >= min_opacity
+    removed = xyz[selected & opaque]
+    if not len(removed):
+        raise ValueError("La parte da rimuovere non contiene gaussiane opache.")
+
+    # 1. Bordo: si cercano solo le gaussiane nella scatola del pezzo allargata di `contact`, per velocità.
+    low, high = removed.min(dim=0).values - contact, removed.max(dim=0).values + contact
+    nearby = (~selected & opaque & ((xyz >= low) & (xyz <= high)).all(dim=1)).nonzero(as_tuple=True)[0]
+    if not len(nearby):
+        raise ValueError("Attorno alla parte rimossa non c'è altra superficie: non serve un coperchio.")
+    gap = torch.cat([torch.cdist(chunk, removed).min(dim=1).values for chunk in xyz[nearby].split(1024)])
+    rim = nearby[gap <= contact]
+    if len(rim) < 20:
+        raise ValueError("Troppo poche gaussiane attorno al buco per stimare il piano del coperchio.")
+
+    # 2. Piano del bordo.
+    points = xyz[rim]
+    center = points.mean(dim=0)
+    eigenvalues, eigenvectors = torch.linalg.eigh((points - center).T @ (points - center) / len(points))
+    normal = eigenvectors[:, 0]
+    planarity = (eigenvalues[0] / eigenvalues[1]).item()
+    if planarity > 0.1:
+        warnings.warn(f"Il bordo del buco non è piano (planarità {planarity:.2f}): il coperchio può sporgere.")
+    helper = normal.new_tensor((1.0, 0.0, 0.0)) if normal[0].abs() < 0.9 else normal.new_tensor((0.0, 1.0, 0.0))
+    first = torch.linalg.cross(normal, helper)
+    first = first / first.norm()
+    second = torch.linalg.cross(normal, first)
+
+    # 3. Impronta del pezzo sul piano.
+    relative = removed - center
+    footprint = relative[(relative @ normal).abs() <= contact]
+    if not len(footprint):
+        raise ValueError("Il pezzo rimosso non tocca il piano del bordo: il coperchio non avrebbe impronta.")
+    footprint = torch.stack((footprint @ first, footprint @ second), dim=1)
+
+    # 4. Griglia sull'impronta allargata.
+    margin = 1.5 * spacing
+    low2, high2 = footprint.min(dim=0).values - margin, footprint.max(dim=0).values + margin
+    grid_u = torch.arange(low2[0].item(), high2[0].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
+    grid_v = torch.arange(low2[1].item(), high2[1].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
+    grid = torch.cartesian_prod(grid_u, grid_v)
+    inside = torch.cat([torch.cdist(chunk, footprint).min(dim=1).values <= margin for chunk in grid.split(1024)])
+    grid = grid[inside]
+    centers = center + grid[:, :1] * first + grid[:, 1:] * second
+
+    nearest = rim[torch.cat([torch.cdist(chunk, points).argmin(dim=1) for chunk in centers.split(1024)])]
+    rotation = matrix_to_quaternion(torch.stack((first, second, normal), dim=1))
+    scale = xyz.new_tensor((0.7 * spacing, 0.7 * spacing, thickness))
+    lid = {
+        "_xyz": centers,
+        "_features_dc": splat._features_dc[nearest],
+        "_features_rest": splat._features_rest[nearest],
+        # Il PLY memorizza il logit dell'opacità e il logaritmo della scala.
+        "_opacity": xyz.new_full((len(centers), 1), math.log(0.99 / 0.01)),
+        "_rotation": rotation.expand(len(centers), 4),
+        "_scaling": scale.log().expand(len(centers), 3),
+    }
+    return _append_gaussians(apply_missing(splat, selected), lid)
 
 
 def _append_gaussians(splat, copies):

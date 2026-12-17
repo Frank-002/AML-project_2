@@ -1,6 +1,7 @@
 """Difetti sintetici di Unicorn, generati sullo splat fine creato da refine_splat.py.
 
 Esempi: python -m splat_editing.generate (tutte le varianti); python -m splat_editing.generate --burr burr_002
+Con --ply si salva anche lo splat 3D di ogni variante (in OUTPUT_DIR/ply), da aprire per esempio in SuperSplat.
 """
 
 import argparse
@@ -21,8 +22,8 @@ from gaussian_splatting.scene.dataset_readers import readCamerasFromTransforms
 from gaussian_splatting.utils.camera_utils import loadCam
 from pose_estimation import checkpoint_path, load_render_settings
 from project_paths import project_path
-from .edits import (apply_burr, apply_fringe, apply_lamella, apply_missing, apply_stain, find_edge, select_patch,
-                    select_stain, surface_frame)
+from .edits import (apply_burr, apply_fringe, apply_lamella, apply_missing, apply_missing_capped, apply_stain, find_edge,
+                    select_patch, select_stain, surface_frame)
 
 
 # Punti della superficie di Unicorn: gli stessi del primo prototipo, per il confronto prima/dopo.
@@ -62,7 +63,8 @@ BURR_003 = dict(point=(0.28, 0.43, -0.47), direction=(0.0, 1.0, 0.0), seed=3)
 # di sfondo attorno) e raramente sono piccolissime (10° percentile 186 px): le altre viste non si tengono.
 MIN_BURR_AREA = 150
 MIN_BURR_BACKGROUND = 0.2
-VARIANT_IDS = (*STAIN_CENTERS, "missing_001", "burr_001", "burr_002", "burr_003")
+# missing_001: corno tolto senza coperchio (si vede dentro la testa), tenuto per il confronto; missing_002: con coperchio.
+VARIANT_IDS = (*STAIN_CENTERS, "missing_001", "missing_002", "burr_001", "burr_002", "burr_003")
 VIEWS = (92, 98, 100)
 # Un pixel entra nella maschera se le gaussiane del difetto ne coprono almeno il 10% (metodo della traccia:
 # difetto in bianco, resto della scena in nero). Scelta con compare_mask_rules sullo splat fine, 35 viste:
@@ -196,6 +198,10 @@ def build_variant(clean, variant_id):
     if variant_id == "missing_001":
         selected = select_unicorn_horn(clean)
         return "Missing", apply_missing(clean, selected), clean, selected
+    if variant_id == "missing_002":
+        # Stesso corno, con il buco chiuso da un coperchio: la maschera resta quella del pezzo tolto.
+        selected = select_unicorn_horn(clean)
+        return "Missing", apply_missing_capped(clean, selected), clean, selected
     if variant_id in ("burr_001", "burr_002"):
         # Bordo esterno della zampa anteriore, nel sistema 3D di Unicorn.
         patch = select_patch(clean, (0.286, 0.466, -0.470), radius=0.015)
@@ -233,7 +239,7 @@ def build_variant(clean, variant_id):
 
 
 @torch.no_grad()
-def generate_defects(model_dir, data_dir, output_dir, variant_ids, splat_path=SPLAT_PATH):
+def generate_defects(model_dir, data_dir, output_dir, variant_ids, splat_path=SPLAT_PATH, save_ply=False):
     """Rende i riferimenti sani e, per ogni variante, immagini difettose e maschere nelle viste VIEWS."""
     clean, cameras, pipeline, background = load_scene(model_dir, data_dir, VIEWS, splat_path)
     black = torch.zeros_like(background)
@@ -256,6 +262,10 @@ def generate_defects(model_dir, data_dir, output_dir, variant_ids, splat_path=SP
 
         for variant_id in variant_ids:
             category, edited, mask_splat, mask_selected = build_variant(clean, variant_id)
+            if save_ply:
+                # Fuori dalla cartella temporanea: lo splat si sovrascrive a ogni esecuzione, non è un campione.
+                (output_dir / "ply").mkdir(parents=True, exist_ok=True)
+                edited.save_ply(str(output_dir / "ply" / f"{variant_id}.ply"))
             masks = render_masks(mask_splat, mask_selected, cameras, pipeline, black)
             for idx, camera in cameras.items():
                 stem = f"{variant_id}_view_{idx:03d}"
@@ -286,8 +296,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Genera immagini, riferimenti sani e maschere di Unicorn.")
     group = parser.add_mutually_exclusive_group()
     group.add_argument("--stain", choices=STAIN_CENTERS, help="genera solo una macchia")
-    group.add_argument("--missing", choices=["missing_001"], help="genera solo il corno mancante")
+    group.add_argument("--missing", choices=["missing_001", "missing_002"],
+                       help="genera solo il corno mancante (missing_002: con il buco chiuso)")
     group.add_argument("--burr", choices=["burr_001", "burr_002", "burr_003"], help="genera solo una bava sulla zampa")
+    parser.add_argument("--ply", action="store_true", help="salva anche lo splat 3D di ogni variante in OUTPUT_DIR/ply")
     args = parser.parse_args()
     selected_id = args.stain or args.missing or args.burr
     generate_defects(
@@ -296,4 +308,5 @@ if __name__ == "__main__":
         output_dir=OUTPUT_DIR,
         # Senza argomenti si generano tutte le varianti (prima solo le macchie).
         variant_ids=[selected_id] if selected_id else VARIANT_IDS,
+        save_ply=args.ply,
     )
