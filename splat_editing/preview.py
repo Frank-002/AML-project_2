@@ -115,21 +115,27 @@ def closeups(splat, shown, chosen, transforms, color0, opac0, title="defect", vi
 
 
 @torch.no_grad()
-def pick_point(splat, transforms, view, x, y, size=400):
-    """Punto 3D della superficie visibile nel pixel (x, y) della camera di training `view`.
+def point_at_pixel(splat, camera, x, y, size=400):
+    """Punto 3D della superficie visibile nel pixel (x, y) di `camera`.
 
     Stessa regola della Cella 14: fra le gaussiane opache che cadono entro 6 pixel si prende la più vicina
-    alla camera. Mostra la vista con il punto segnato, per controllare di aver preso il posto giusto.
+    alla camera.
     """
-    camera = camera_from_c2w(transforms["frames"][view]["transform_matrix"], transforms["camera_angle_x"], size)
     xyz = splat.get_xyz
     p = torch.cat([xyz, torch.ones_like(xyz[:, :1])], 1) @ camera.full_proj_transform
     pixels = (p[:, :2] / p[:, 3:] + 1) / 2 * size
     near = ((pixels - torch.tensor([x, y], device=xyz.device)).norm(dim=1) < 6) & (p[:, 3] > 0) \
         & (splat.get_opacity[:, 0] > 0.5)
     if not near.any():
-        raise ValueError(f"Nessuna gaussiana nel pixel ({x}, {y}) della vista {view}: scegli un punto sull'oggetto.")
-    point = xyz[torch.where(near, p[:, 3], torch.inf).argmin()].detach()
+        raise ValueError(f"Nessuna gaussiana nel pixel ({x}, {y}): scegli un punto sull'oggetto.")
+    return xyz[torch.where(near, p[:, 3], torch.inf).argmin()].detach()
+
+
+@torch.no_grad()
+def pick_point(splat, transforms, view, x, y, size=400):
+    """Come point_at_pixel, nella camera di training `view`; mostra la vista con il punto segnato."""
+    camera = camera_from_c2w(transforms["frames"][view]["transform_matrix"], transforms["camera_angle_x"], size)
+    point = point_at_pixel(splat, camera, x, y, size)
     plt.figure(figsize=(5, 5))
     plt.imshow(draw(splat, camera))
     plt.plot(x, y, "r+", markersize=20, markeredgewidth=2)

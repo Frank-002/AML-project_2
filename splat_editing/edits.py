@@ -154,6 +154,40 @@ def apply_missing(splat, selected):
 
 
 @torch.no_grad()
+def cut_at_face(splat, selected, face_point, piece_point, radius=0.03, gap=0.003, min_opacity=0.5):
+    """Restringe la selezione a ciò che sta dal lato del pezzo rispetto alla faccia su cui il pezzo è appoggiato.
+
+    La faccia è il piano dei centri delle gaussiane opache entro `radius` da `face_point` (PCA, come in
+    surface_frame); il lato è quello in cui si trova `piece_point`. Restano escluse le gaussiane entro `gap`
+    dal piano, cioè lo strato della faccia stessa. Così un pezzo si toglie con bordi dritti lungo la faccia e
+    il buco è piano, come vuole apply_missing_capped; una sfera più grande del pezzo, da sola, intaglia anche
+    il corpo. `face_point` va preso sulla faccia, un po' lontano dal pezzo, perché il piano non includa i
+    suoi fianchi.
+    """
+    xyz = splat.get_xyz
+    face_point = torch.as_tensor(face_point, dtype=xyz.dtype, device=xyz.device)
+    piece_point = torch.as_tensor(piece_point, dtype=xyz.dtype, device=xyz.device)
+    near = (splat.get_opacity[:, 0] >= min_opacity) & (torch.linalg.vector_norm(xyz - face_point, dim=1) <= radius)
+    if near.sum() < 20:
+        raise ValueError("Troppo poche gaussiane attorno al punto della faccia: sceglilo sulla superficie dell'oggetto.")
+    points = xyz[near]
+    center = points.mean(dim=0)
+    eigenvalues, eigenvectors = torch.linalg.eigh((points - center).T @ (points - center) / len(points))
+    normal = eigenvectors[:, 0]
+    planarity = (eigenvalues[0] / eigenvalues[1]).item()
+    if planarity > 0.1:
+        warnings.warn(f"Attorno al punto della faccia la superficie non è piana (planarità {planarity:.2f}): "
+                      "sceglilo al centro di una faccia, lontano da spigoli e dal pezzo.")
+    side = torch.sign((piece_point - center) @ normal)
+    if side == 0:
+        raise ValueError("Il pezzo sta sul piano della faccia: scegli un punto sul pezzo che sporge.")
+    kept = selected & (((xyz - center) @ normal) * side > gap)
+    if not kept.any():
+        raise ValueError("Dal lato del pezzo non resta nulla da togliere: controlla i due punti scelti.")
+    return kept
+
+
+@torch.no_grad()
 def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness=0.0008, min_opacity=0.5):
     """Come apply_missing, ma chiude il buco con un "coperchio" piatto, così non si vede attraverso l'oggetto.
 
