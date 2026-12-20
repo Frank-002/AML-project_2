@@ -62,8 +62,11 @@ def random_piece(splat, rng):
         low, high = xyz[piece].min(dim=0).values, xyz[piece].max(dim=0).values
         if len(piece) >= MIN_GAUSSIANS and (high - low).max() <= PIECE_SIZE \
                 and PIECE_LENGTH[0] <= height[piece].max() <= PIECE_LENGTH[1]:
-            # Anche le gaussiane quasi trasparenti attorno al pezzo: sono tante e insieme ne lasciano l'ombra.
-            selected = ~visible & (height > 0) & ((xyz > low - 2 * VOXEL) & (xyz < high + 2 * VOXEL)).all(dim=1)
+            # Con il pezzo si toglie tutto ciò che gli sta dentro o a ridosso, anche se staccato o quasi trasparente
+            # (altrimenti resta un'ombra). Si salvano solo le parti vicine che escono da questa zona.
+            selected = (height > 0) & ((xyz > low - 4 * VOXEL) & (xyz < high + 4 * VOXEL)).all(dim=1)
+            others = np.unique(part[~selected[beyond].cpu().numpy()])
+            selected[beyond[torch.as_tensor(np.isin(part, others), device=xyz.device)]] = False
             selected[piece] = True
             return selected
     raise ValueError("Nessuna sporgenza adatta trovata.")

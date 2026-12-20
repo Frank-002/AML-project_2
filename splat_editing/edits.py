@@ -267,6 +267,10 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     planarity = (eigenvalues[0] / eigenvalues[1]).item()
     if planarity > 0.1:
         warnings.warn(f"Il bordo del buco non è piano (planarità {planarity:.2f}): il coperchio può sporgere.")
+    # Il coperchio va a filo del taglio, non a metà del bordo: così le gaussiane rimaste gli stanno dietro.
+    if (removed.mean(dim=0) - center) @ normal < 0:
+        normal = -normal
+    center = center + ((points - center) @ normal).quantile(0.95).clamp(max=contact) * normal
     helper = normal.new_tensor((1.0, 0.0, 0.0)) if normal[0].abs() < 0.9 else normal.new_tensor((0.0, 1.0, 0.0))
     first = torch.linalg.cross(normal, helper)
     first = first / first.norm()
@@ -309,7 +313,8 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     else:
         raise ValueError(f"Colore del coperchio sconosciuto: {color}. Disponibili: average, nearest.")
 
-    # 5. Gaussiane rimaste a ridosso del coperchio, lontane dal suo contorno (dove ci sono le pareti dell'oggetto).
+    # 5. Gaussiane rimaste a ridosso del coperchio: davanti si tolgono tutte, dietro solo quelle lontane dal suo
+    # contorno, dove ci sono le pareti dell'oggetto.
     # Qui contano tutte, anche le quasi trasparenti.
     leftover = (~selected & ((xyz >= low) & (xyz <= high)).all(dim=1)
                 & (((xyz - center) @ normal).abs() <= 2 * contact)).nonzero(as_tuple=True)[0]
@@ -317,8 +322,10 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     cell = ((flat - low2) / spacing).round().long().cpu().numpy()
     on_grid = ((cell >= 0) & (cell < np.array(depth.shape))).all(axis=1)
     cell = cell.clip(0, np.array(depth.shape) - 1)
+    in_front = ((xyz[leftover] - center) @ normal > 0).cpu().numpy()
+    limit = np.where(in_front, -margin, contact / 2)
     hidden = selected.clone()
-    hidden[leftover[torch.as_tensor(on_grid & (depth[cell[:, 0], cell[:, 1]] > contact / 2), device=xyz.device)]] = True
+    hidden[leftover[torch.as_tensor(on_grid & (depth[cell[:, 0], cell[:, 1]] > limit), device=xyz.device)]] = True
 
     rotation = matrix_to_quaternion(torch.stack((first, second, normal), dim=1))
     scale = xyz.new_tensor((0.7 * spacing, 0.7 * spacing, thickness))
