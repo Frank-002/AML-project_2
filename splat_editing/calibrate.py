@@ -104,23 +104,23 @@ def random_tangent(normal, rng):
     return math.cos(angle) * first + math.sin(angle) * torch.linalg.cross(normal, first)
 
 
-def find_edges(splat):
+def find_edges(splat, seed=SEED, max_edges=MAX_EDGES):
     """Spigoli (inizio, fine, uscita, normale) e lunghezza minima scelta, preferendo gli spigoli lunghi."""
-    rng = np.random.default_rng(SEED)
+    rng = np.random.default_rng(seed)
     edges = []
-    for frame in surface_points(splat, SEED + 1, EDGE_TRIES):
+    for frame in surface_points(splat, seed + 1, EDGE_TRIES):
         found = find_edge(splat, frame, random_tangent(frame.normal, rng))
         if found is not None and torch.linalg.vector_norm(found[1] - found[0]) >= EDGE_LENGTHS[-1]:
             edges.append((*found, frame.normal))
-            if sum(edge_length(edge) >= EDGE_LENGTHS[0] for edge in edges) >= MAX_EDGES:
+            if sum(edge_length(edge) >= EDGE_LENGTHS[0] for edge in edges) >= max_edges:
                 break
     for min_length in EDGE_LENGTHS:
         chosen = [edge for edge in edges if edge_length(edge) >= min_length]
         if len(chosen) >= MIN_EDGES:
-            return chosen[:MAX_EDGES], min_length
+            return chosen[:max_edges], min_length
     if not edges:
         raise ValueError("nessuno spigolo dritto e libero trovato")
-    return edges[:MAX_EDGES], EDGE_LENGTHS[-1]
+    return edges[:max_edges], EDGE_LENGTHS[-1]
 
 
 def edge_length(edge):

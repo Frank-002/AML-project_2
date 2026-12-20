@@ -1,6 +1,8 @@
 """Generatore di difetti casuali: un solo ciclo per macchie, bave e pezzi mancanti.
 
-Per ogni difetto sceglie a caso punto, forma e colore, lo crea con le funzioni di edits.py e salva alcune viste:
+I posti possibili si cercano sull'oggetto sano e si raggruppano per zona: ogni zona si usa una volta prima di ripeterla,
+così i difetti non finiscono sempre sulle stesse parti. Forma e colore sono casuali. Per ogni difetto si salvano
+alcune viste:
 
     test/<tipo>/<nome>.png                immagine con il difetto
     reference/<tipo>/<nome>.png           oggetto sano, stessa vista
@@ -32,6 +34,8 @@ PIECE_SIZE = 0.45             # dimensione massima del pezzo in ogni direzione
 VOXEL = 0.01                  # due gaussiane più distanti di così, senza altre in mezzo, sono parti separate
 MIN_GAUSSIANS = 200           # sotto questo numero non è un pezzo, ma qualche gaussiana isolata
 MIN_PIXELS = 100              # viste in cui il difetto è più piccolo di così non si salvano
+PLACES = dict(Stains=200, Burrs=60, Missing=40)  # posti da cercare per ogni tipo
+ZONE = 0.12                   # due posti più vicini di così sono nella stessa zona
 TRIES = 50                    # quante volte si riprova se la scelta casuale non va bene
 
 
@@ -72,21 +76,71 @@ def random_piece(splat, rng):
     raise ValueError("Nessuna sporgenza adatta trovata.")
 
 
-def random_defect(kind, clean, points, edges, params, rng):
+def group_by_zone(places, centers, rng):
+    """Raggruppa i posti vicini fra loro; le zone sono in ordine casuale."""
+    zones = []
+    for place, center in zip(places, centers):
+        for zone_center, members in zones:
+            if torch.linalg.vector_norm(center - zone_center) < ZONE:
+                members.append(place)
+                break
+        else:
+            zones.append((center, [place]))
+    return [zones[k][1] for k in rng.permutation(len(zones))]
+
+
+def cap_piece(clean, selected):
+    """Toglie il pezzo e chiude il buco; errore (UserWarning) se il coperchio sporgerebbe o non chiuderebbe."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        return apply_missing_capped(clean, selected)
+
+
+@torch.no_grad()
+def find_places(clean, seed, kinds=KINDS):
+    """Posti possibili per ogni tipo, divisi in zone: punti per le macchie, spigoli per le bave, pezzi da togliere."""
+    rng = np.random.default_rng(seed)
+    places = {}
+    if "Stains" in kinds:
+        points = list(islice(surface_points(clean, seed, 20000), PLACES["Stains"]))
+        places["Stains"] = group_by_zone(points, [point.center for point in points], rng)
+    if "Burrs" in kinds:
+        edges = find_edges(clean, seed, PLACES["Burrs"])[0]
+        places["Burrs"] = group_by_zone(edges, [(edge[0] + edge[1]) / 2 for edge in edges], rng)
+    if "Missing" in kinds:
+        pieces = []
+        for _ in range(PLACES["Missing"]):
+            try:
+                selected = random_piece(clean, rng)
+                cap_piece(clean, selected)  # si tengono solo i pezzi che lasciano un buco da chiudere bene
+            except (ValueError, UserWarning):
+                continue
+            pieces.append(selected)
+        places["Missing"] = group_by_zone(pieces, [clean.get_xyz[piece].mean(dim=0) for piece in pieces], rng)
+    for kind, zones in places.items():
+        print(f"{kind}: {sum(map(len, zones))} posti in {len(zones)} zone", flush=True)
+        if not zones:
+            raise ValueError(f"Nessun posto trovato per {kind}.")
+    return places
+
+
+def random_defect(kind, clean, places, params, rng, turn):
+    """Difetto casuale nella zona numero `turn` (dopo l'ultima si ricomincia)."""
+    zone = places[kind][turn % len(places[kind])]
+    place = zone[rng.integers(len(zone))]
+    return build_defect(kind, clean, place, params, rng)
+
+
+def build_defect(kind, clean, place, params, rng):
     """Crea un difetto casuale: splat modificato, splat da cui rendere la maschera, gaussiane del difetto."""
     if kind == "Stains":
-        point = points[rng.integers(len(points))]
         paint = params["stains"]["paints"][rng.integers(len(params["stains"]["paints"]))]
-        selected = select_stain(clean, point.center, point.normal, **sample_stain(rng, params["stains"]["shape"]))
+        selected = select_stain(clean, place.center, place.normal, **sample_stain(rng, params["stains"]["shape"]))
         return apply_stain(clean, selected, paint["color"]), clean, selected
     if kind == "Burrs":
-        edge = edges[rng.integers(len(edges))]
-        edited = apply_fringe(clean, *edge, sample_fringe(rng, edge_length(edge), params["burrs"]["fringe"]))
+        edited = apply_fringe(clean, *place, sample_fringe(rng, edge_length(place), params["burrs"]["fringe"]))
         return edited, edited, slice(len(clean.get_xyz), None)  # le gaussiane nuove sono in coda
-    selected = random_piece(clean, rng)
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", UserWarning)  # coperchio che sporge o non chiude: si prova un altro pezzo
-        return apply_missing_capped(clean, selected), clean, selected
+    return cap_piece(clean, place), clean, place
 
 
 def save_views(scene, kind, name, defect, count, rng, output):
@@ -118,8 +172,7 @@ def populate(obj, count, views, seed=0):
     params = json.loads(PARAMS.read_text(encoding="utf-8"))[obj]
     output = DATA_ROOT / "synthetic_random" / obj
     scene = Scene(obj)
-    points = list(islice(surface_points(scene.clean, seed, 20000), 200))
-    edges = find_edges(scene.clean)[0]
+    places = find_places(scene.clean, seed)
     for kind in KINDS:
         for i in range(count):
             name = f"{kind.lower()}_s{seed}_{i:04d}"
@@ -127,9 +180,9 @@ def populate(obj, count, views, seed=0):
                 continue
             rng = np.random.default_rng([seed, KINDS.index(kind), i])
             saved = 0
-            for _ in range(TRIES):
+            for attempt in range(TRIES):  # se un posto non va bene si passa alla zona dopo
                 try:
-                    defect = random_defect(kind, scene.clean, points, edges, params, rng)
+                    defect = random_defect(kind, scene.clean, places, params, rng, i + attempt)
                 except (ValueError, UserWarning):
                     continue
                 saved = save_views(scene, kind, name, defect, views, rng, output)
