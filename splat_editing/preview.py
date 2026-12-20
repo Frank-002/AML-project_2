@@ -12,10 +12,16 @@ Per guardare da vicino un altro punto dell'oggetto, lo si sceglie in un'immagine
     spot = preview.pick_point(shown, info, view=50, x=200, y=150)
     preview.free_view(shown, info, focus=spot)
 
+Per guardare i difetti del generatore (populate.py), ognuno con la posizione e la sua vista 3D:
+
+    preview.show_defects(kinds=["Missing"], count=5, seed=1)
+
 Le funzioni non modificano gli splat che ricevono.
 """
 
 import copy
+import json
+import math
 from types import SimpleNamespace
 
 import matplotlib.pyplot as plt
@@ -26,6 +32,8 @@ from gaussian_splatting.gaussian_renderer import render
 from gaussian_splatting.scene.cameras import Camera
 
 PIPE = SimpleNamespace(debug=False, compute_cov3D_python=False, convert_SHs_python=False)
+# Oggetti già caricati da show_defects; globals() li conserva anche dopo importlib.reload.
+_SCENES = globals().get("_SCENES", {})
 SPLAT_TENSORS = ("_xyz", "_features_dc", "_features_rest", "_opacity", "_scaling", "_rotation")
 
 
@@ -195,3 +203,71 @@ def download_ply(splat, path):
     print(f"{kept:,} gaussiane tenute, {removed:,} tolte: {path}")
     from google.colab import files
     files.download(str(path))
+
+
+@torch.no_grad()
+def show_where(healthy, shown, mask_splat, selected, transforms, title, step=10, margin=30):
+    """Dove si trova un difetto: oggetto sano con il contorno in rosso, difetto e primo piano.
+
+    Si usa la camera di training (una ogni `step`) da cui il difetto si vede di più. Restituisce il centro del
+    difetto, da usare come `focus` di free_view.
+    """
+    middle = mask_splat.get_xyz[selected].mean(dim=0).detach()
+    white = torch.zeros_like(mask_splat.get_xyz)
+    white[selected] = 1
+    best = None
+    for frame in transforms["frames"][::step]:
+        c2w = np.array(frame["transform_matrix"])
+        camera = camera_from_c2w(c2w, transforms["camera_angle_x"])
+        mask = draw(mask_splat, camera, colors=white, bg=0.0)[..., 0] >= 0.1
+        if best is None or mask.sum() > best[0].sum():
+            best = mask, camera, c2w
+    mask, camera, c2w = best
+    if not mask.any():
+        print(f"{title}: hidden from these cameras")
+        return middle
+    defect = draw(shown, camera)
+    ys, xs = np.nonzero(mask)
+    fig, ax = plt.subplots(1, 3, figsize=(15, 5))
+    ax[0].imshow(draw(healthy, camera))
+    ax[0].contour(mask.astype(float), [0.5], colors="red", linewidths=2)
+    ax[1].imshow(defect)
+    ax[2].imshow(defect[max(ys.min() - margin, 0):ys.max() + margin, max(xs.min() - margin, 0):xs.max() + margin])
+    for a, name in zip(ax, [f"{title}: where it is (healthy toy)", "with the defect", "close-up"]):
+        a.set_title(name)
+        a.axis("off")
+    plt.show()
+    # Valori dei cursori di free_view che guardano il difetto dallo stesso lato.
+    x, y, z = c2w[:3, 3] - _to_numpy(middle)
+    azimuth = round(math.degrees(math.atan2(y, x)) % 360 / 5) * 5
+    elevation = round(math.degrees(math.atan2(z, math.hypot(x, y))) / 5) * 5
+    print(f"To see it below: azimuth = {azimuth}, elevation = {elevation}, zoom = 3")
+    return middle
+
+
+def show_defects(obj="02Unicorn", kinds=("Missing",), count=5, seed=0):
+    """Rifà i primi `count` difetti di populate.py e mostra per ognuno posizione, primo piano e vista 3D.
+
+    Con lo stesso seme sono gli stessi difetti salvati dal generatore. Restituisce gli splat, per download_ply.
+    """
+    from . import populate
+
+    if obj not in _SCENES:
+        with torch.no_grad():
+            _SCENES[obj] = populate.Scene(obj)
+    clean = _SCENES[obj].clean
+    params = json.loads(populate.PARAMS.read_text(encoding="utf-8"))[obj]
+    transforms = json.loads((populate.DATA_ROOT / obj / "transforms_train.json").read_text(encoding="utf-8"))
+    places = populate.find_places(clean, seed)
+    toys = {}
+    for kind in kinds:
+        for i in range(count):
+            defect = populate.make_defect(kind, i, seed, clean, places, params)
+            if defect is None:
+                print(f"{kind} {i}: could not be made")
+                continue
+            toys[kind, i], mask_splat, selected = defect
+            print(f"========== {kind} {i} (seed {seed}) ==========")
+            middle = show_where(clean, toys[kind, i], mask_splat, selected, transforms, f"{kind} {i}")
+            free_view(toys[kind, i], transforms, focus=middle)
+    return toys

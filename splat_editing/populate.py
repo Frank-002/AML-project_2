@@ -143,6 +143,18 @@ def build_defect(kind, clean, place, params, rng):
     return cap_piece(clean, place), clean, place
 
 
+@torch.no_grad()
+def make_defect(kind, i, seed, clean, places, params):
+    """Rifà il difetto numero `i` di populate (per preview.show_defects); None se non si riesce."""
+    rng = np.random.default_rng([seed, KINDS.index(kind), i])
+    for attempt in range(TRIES):
+        try:
+            return random_defect(kind, clean, places, params, rng, i + attempt)
+        except (ValueError, UserWarning):
+            continue
+    return None
+
+
 def save_views(scene, kind, name, defect, count, rng, output):
     """Salva immagine, riferimento e maschera da `count` viste a caso in cui il difetto si vede."""
     edited, mask_splat, selected = defect

@@ -30,11 +30,13 @@ The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11
 | 9 | Run SplatPose (`run_baseline.py`). Set `CLASSES` and `SEEDS` at the top | ✅ | continues |
 | 10 | Show the end of the newest log (when Cell 9 fails) | if needed | if needed |
 | 11 | Show the results table | at the end | at the end |
-| 12 | Part 2: load the trained Unicorn | after Cell 9 | after Cells 1–6 |
-| 13 | Show the healthy toy from a chosen camera, to pick a point | repeat freely | repeat freely |
-| 14 | Create a stain or a missing part at that point; show healthy, defect and mask | repeat freely | repeat freely |
+| 11b | Make the finer 3D model of Unicorn (only small Gaussians) | ✅ after Cell 9 | skipped |
+| 12–17 | Optional: make one stain, missing part or burr by hand and look at it in 3D | repeat freely | repeat freely |
+| 18 | Generator: random stains, burrs and missing parts, saved on Drive | ✅ after Cell 11b | if needed |
+| 19 | Show the saved pictures: healthy, defect, mask | after Cell 18 | after Cell 18 |
+| 20 | Show the same defects in 3D, each with its own sliders | after Cell 18 | after Cell 18 |
 
-Cells 12–14 only display the images; they don't save any files or change the trained model on Drive.
+Cell 18 runs `python -m splat_editing.populate -c 02Unicorn -n 5 --seed 1` and saves to `MAD-Sim_3dgs/synthetic_random/02Unicorn/`: `test/` (defects), `reference/` (same views, healthy) and `ground_truth/` (masks). The same seed always chooses the same defects.
 
 **After a disconnect or a change of GPU type:** run Cells 1–6, then Cell 9 again. Colab gives you a new machine, so the Drive mount, installed packages and environment variables are lost; the files on Drive are kept.
 
@@ -65,7 +67,7 @@ No paths need to be changed: `project_paths.py` finds everything relative to the
 
 ## 5. Changes to the team code
 
-The notebook makes these changes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes changes 2, 3 and 5 before each `git pull`, so updating never conflicts, and Cell 4 applies them again.
+The notebook makes these changes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes changes 2, 3 and 5 before each `git pull`, so updating never conflicts, and applies them again right after. Cell 4 applies change 1 and builds the CUDA extensions.
 
 ### Change 1: `#include <cstdint>` in the rasterizer
 
