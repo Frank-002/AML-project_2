@@ -17,33 +17,55 @@ import json
 import warnings
 
 import numpy as np
+from scipy import ndimage
 import torch
 from torchvision.transforms.functional import to_pil_image
 
 from gaussian_splatting.gaussian_renderer import render
 from .calibrate import PARAMS, Scene, edge_length, find_edges, surface_points
-from .edits import apply_fringe, apply_missing_capped, apply_stain, select_sphere, select_stain
+from .edits import apply_fringe, apply_missing_capped, apply_stain, select_stain
 from .generate import DATA_ROOT, burr_visible, render_masks, sample_fringe, sample_stain
 
 KINDS = ("Stains", "Burrs", "Missing")
-MISSING_DEPTH = (0.08, 0.25)  # lunghezza del pezzo tolto, in unità della scena (il corno di Unicorn è circa 0.33)
+PIECE_LENGTH = (0.06, 0.35)   # quanto sporge il pezzo tolto, in unità della scena (il corno di Unicorn: 0.33)
+PIECE_SIZE = 0.45             # dimensione massima del pezzo in ogni direzione
+VOXEL = 0.01                  # due gaussiane più distanti di così, senza altre in mezzo, sono parti separate
 MIN_GAUSSIANS = 200           # sotto questo numero non è un pezzo, ma qualche gaussiana isolata
 MIN_PIXELS = 100              # viste in cui il difetto è più piccolo di così non si salvano
 TRIES = 50                    # quante volte si riprova se la scelta casuale non va bene
 
 
 def random_piece(splat, rng):
-    """Pezzo che sporge: la punta dell'oggetto in una direzione a caso, tagliata con un piano."""
-    xyz = splat.get_xyz
-    direction = xyz.new_tensor(rng.normal(size=3))
-    height = xyz @ (direction / direction.norm())
-    tip = torch.where(splat.get_opacity[:, 0] >= 0.5, height, -torch.inf).argmax()
-    depth = rng.uniform(*MISSING_DEPTH)
-    # La sfera evita di togliere anche altre sporgenze alla stessa altezza.
-    selected = select_sphere(splat, xyz[tip], 2 * depth) & (height > height[tip] - depth)
-    if selected.sum() < MIN_GAUSSIANS:
-        raise ValueError("Il pezzo scelto è troppo piccolo.")
-    return selected
+    """Pezzo che sporge, tagliato dritto: la parte oltre un punto a caso lungo uno degli assi x, y, z.
+
+    Si tiene solo la parte collegata al punto (per esempio un piede, non anche quello accanto). Se è troppo
+    grande non è una sporgenza ma il corpo dell'oggetto, e si prova un altro punto.
+    """
+    xyz, visible = splat.get_xyz, splat.get_opacity[:, 0] >= 0.1
+    candidates = (splat.get_opacity[:, 0] >= 0.5).nonzero()[:, 0]
+    # La direzione si sceglie prima: altrimenti uscirebbe quasi sempre la sporgenza più facile (il corno di Unicorn).
+    axis, sign = rng.integers(3), rng.choice((-1, 1))
+    reach = PIECE_SIZE + 5 * VOXEL
+    for _ in range(300):
+        offset = xyz - xyz[candidates[rng.integers(len(candidates))]]
+        height = sign * offset[:, axis]
+        beyond = (visible & (height > 0) & (offset.abs() < reach).all(dim=1)).nonzero()[:, 0]
+        if len(beyond) < MIN_GAUSSIANS:
+            continue
+        # Parti collegate: si riempie una griglia 3D e si numerano i gruppi di celle vicine.
+        cells = ((offset[beyond] + reach) / VOXEL).long().cpu().numpy()
+        grid = np.zeros((int(2 * reach / VOXEL) + 1,) * 3, bool)
+        grid[tuple(cells.T)] = True
+        part = ndimage.label(grid)[0][tuple(cells.T)]
+        nearest = offset[beyond].norm(dim=1).argmin().item()
+        piece = beyond[torch.as_tensor(part == part[nearest], device=xyz.device)]
+        size = xyz[piece].max(dim=0).values - xyz[piece].min(dim=0).values
+        if len(piece) >= MIN_GAUSSIANS and size.max() <= PIECE_SIZE \
+                and PIECE_LENGTH[0] <= height[piece].max() <= PIECE_LENGTH[1]:
+            selected = torch.zeros_like(visible)
+            selected[piece] = True
+            return selected
+    raise ValueError("Nessuna sporgenza adatta trovata.")
 
 
 def random_defect(kind, clean, points, edges, params, rng):
@@ -58,7 +80,9 @@ def random_defect(kind, clean, points, edges, params, rng):
         edited = apply_fringe(clean, *edge, sample_fringe(rng, edge_length(edge), params["burrs"]["fringe"]))
         return edited, edited, slice(len(clean.get_xyz), None)  # le gaussiane nuove sono in coda
     selected = random_piece(clean, rng)
-    return apply_missing_capped(clean, selected), clean, selected
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)  # coperchio che sporge o non chiude: si prova un altro pezzo
+        return apply_missing_capped(clean, selected), clean, selected
 
 
 def save_views(scene, kind, name, defect, count, rng, output):
@@ -92,8 +116,6 @@ def populate(obj, count, views, seed=0):
     scene = Scene(obj)
     points = list(islice(surface_points(scene.clean, seed, 20000), 200))
     edges = find_edges(scene.clean)[0]
-    # Se il taglio non è piano il coperchio sporgerebbe: si prova un altro pezzo.
-    warnings.filterwarnings("error", message="Il bordo del buco non è piano")
     for kind in KINDS:
         for i in range(count):
             name = f"{kind.lower()}_s{seed}_{i:04d}"

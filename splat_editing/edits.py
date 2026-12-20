@@ -5,7 +5,9 @@ import math
 from typing import NamedTuple
 import warnings
 
-from scipy.spatial import Delaunay, QhullError
+import numpy as np
+from scipy import ndimage
+from scipy.spatial import ConvexHull, QhullError
 import torch
 
 from gaussian_splatting.utils.sh_utils import RGB2SH
@@ -223,14 +225,16 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     2. piano: centro e normale dei centri del bordo (PCA, come in surface_frame);
     3. impronta: le gaussiane del pezzo tolto entro `contact` dal piano, proiettate sul piano (la sezione
        con cui il pezzo toccava l'oggetto);
-    4. coperchio: una griglia di passo `spacing` sull'impronta, allargata di 1.5 passi per sovrapporsi al
-       bordo, con una gaussiana piatta (spessore `thickness`) per punto, opacità 0.99. Con color="average"
+    4. coperchio: una griglia di passo `spacing` dentro il contorno dell'impronta (mai nel vuoto fra due parti
+       separate), allargata di 1.5 passi per sovrapporsi al bordo, con una gaussiana piatta (spessore `thickness`) per punto, opacità 0.99. Con color="average"
        tutte le gaussiane hanno il colore mediano del bordo (un grigio uniforme: copiare la gaussiana più
        vicina dava un coperchio a chiazze, con un anello visibile); con color="nearest" quello della
-       gaussiana del bordo più vicina.
+       gaussiana del bordo più vicina;
+    5. pulizia: si nascondono le gaussiane rimaste a ridosso del coperchio, che altrimenti lo macchiano.
 
     Pensato per pezzi che sporgono e si appoggiano su una faccia piana. Se il bordo non è piano (pezzo
-    incastrato fra due facce) il coperchio può sporgere: si avvisa con un warning.
+    incastrato fra due facce) il coperchio può sporgere: si avvisa con un warning. Si avvisa anche se il taglio
+    non è una sezione unica e piena (più parti tagliate insieme, oppure contorno aperto).
     """
     if not selected.any():
         raise ValueError("La parte da rimuovere non contiene gaussiane.")
@@ -275,21 +279,24 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
         raise ValueError("Il pezzo rimosso non tocca il piano del bordo: il coperchio non avrebbe impronta.")
     footprint = torch.stack((footprint @ first, footprint @ second), dim=1)
 
-    # 4. Griglia sull'impronta, con un piccolo margine per sovrapporsi al bordo. L'interno è l'inviluppo
-    # convesso dei centri: sullo splat della baseline i centri sono distanti fra loro e la sola distanza dai
-    # centri lascerebbe il coperchio a buchi.
+    # 4. Griglia sull'impronta. I centri vicini fra loro (entro `contact`) si uniscono in un contorno, se ne riempie
+    # l'interno e si torna indietro fino a un piccolo margine, che si sovrappone al bordo.
     margin = 1.5 * spacing
-    low2, high2 = footprint.min(dim=0).values - margin, footprint.max(dim=0).values + margin
+    low2, high2 = footprint.min(dim=0).values - contact - 2 * spacing, footprint.max(dim=0).values + contact + 2 * spacing
     grid_u = torch.arange(low2[0].item(), high2[0].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
     grid_v = torch.arange(low2[1].item(), high2[1].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
     grid = torch.cartesian_prod(grid_u, grid_v)
-    inside = torch.cat([torch.cdist(chunk, footprint).min(dim=1).values <= margin for chunk in grid.split(1024)])
+    near = torch.cat([torch.cdist(chunk, footprint).min(dim=1).values <= contact for chunk in grid.split(1024)])
+    filled = ndimage.binary_fill_holes(near.reshape(len(grid_u), len(grid_v)).cpu().numpy())
+    depth = ndimage.distance_transform_edt(filled) * spacing - contact  # distanza dal contorno, positiva all'interno
+    inside = depth >= -margin
     try:
-        hull = Delaunay(footprint.cpu().numpy())
-        inside |= torch.as_tensor(hull.find_simplex(grid.cpu().numpy()) >= 0, device=xyz.device)
+        solid = (depth >= 0).sum() * spacing**2 / ConvexHull(footprint.cpu().numpy()).volume  # in 2D volume è l'area
     except (QhullError, ValueError):
-        pass  # impronta di pochi punti o allineati: resta la sola distanza dai centri
-    grid = grid[inside]
+        solid = 0.0
+    if solid < 0.85:
+        warnings.warn("Il taglio non è una sezione unica e piena: il coperchio può non chiudere tutto il buco.")
+    grid = grid[torch.as_tensor(inside.ravel(), device=xyz.device)]
     centers = center + grid[:, :1] * first + grid[:, 1:] * second
 
     if color == "average":
@@ -301,6 +308,16 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
         dc, rest = splat._features_dc[nearest], splat._features_rest[nearest]
     else:
         raise ValueError(f"Colore del coperchio sconosciuto: {color}. Disponibili: average, nearest.")
+
+    # 5. Gaussiane rimaste a ridosso del coperchio, lontane dal suo contorno (dove ci sono le pareti dell'oggetto).
+    leftover = nearby[((xyz[nearby] - center) @ normal).abs() <= 2 * contact]
+    flat = torch.stack(((xyz[leftover] - center) @ first, (xyz[leftover] - center) @ second), dim=1)
+    cell = ((flat - low2) / spacing).round().long().cpu().numpy()
+    on_grid = ((cell >= 0) & (cell < np.array(depth.shape))).all(axis=1)
+    cell = cell.clip(0, np.array(depth.shape) - 1)
+    hidden = selected.clone()
+    hidden[leftover[torch.as_tensor(on_grid & (depth[cell[:, 0], cell[:, 1]] > contact / 2), device=xyz.device)]] = True
+
     rotation = matrix_to_quaternion(torch.stack((first, second, normal), dim=1))
     scale = xyz.new_tensor((0.7 * spacing, 0.7 * spacing, thickness))
     lid = {
@@ -312,7 +329,7 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
         "_rotation": rotation.expand(len(centers), 4),
         "_scaling": scale.log().expand(len(centers), 3),
     }
-    return _append_gaussians(apply_missing(splat, selected), lid)
+    return _append_gaussians(apply_missing(splat, hidden), lid)
 
 
 def _append_gaussians(splat, copies):
