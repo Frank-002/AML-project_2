@@ -310,7 +310,9 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
         raise ValueError(f"Colore del coperchio sconosciuto: {color}. Disponibili: average, nearest.")
 
     # 5. Gaussiane rimaste a ridosso del coperchio, lontane dal suo contorno (dove ci sono le pareti dell'oggetto).
-    leftover = nearby[((xyz[nearby] - center) @ normal).abs() <= 2 * contact]
+    # Qui contano tutte, anche le quasi trasparenti.
+    leftover = (~selected & ((xyz >= low) & (xyz <= high)).all(dim=1)
+                & (((xyz - center) @ normal).abs() <= 2 * contact)).nonzero(as_tuple=True)[0]
     flat = torch.stack(((xyz[leftover] - center) @ first, (xyz[leftover] - center) @ second), dim=1)
     cell = ((flat - low2) / spacing).round().long().cpu().numpy()
     on_grid = ((cell >= 0) & (cell < np.array(depth.shape))).all(axis=1)

@@ -59,10 +59,11 @@ def random_piece(splat, rng):
         part = ndimage.label(grid)[0][tuple(cells.T)]
         nearest = offset[beyond].norm(dim=1).argmin().item()
         piece = beyond[torch.as_tensor(part == part[nearest], device=xyz.device)]
-        size = xyz[piece].max(dim=0).values - xyz[piece].min(dim=0).values
-        if len(piece) >= MIN_GAUSSIANS and size.max() <= PIECE_SIZE \
+        low, high = xyz[piece].min(dim=0).values, xyz[piece].max(dim=0).values
+        if len(piece) >= MIN_GAUSSIANS and (high - low).max() <= PIECE_SIZE \
                 and PIECE_LENGTH[0] <= height[piece].max() <= PIECE_LENGTH[1]:
-            selected = torch.zeros_like(visible)
+            # Anche le gaussiane quasi trasparenti attorno al pezzo: sono tante e insieme ne lasciano l'ombra.
+            selected = ~visible & (height > 0) & ((xyz > low - 2 * VOXEL) & (xyz < high + 2 * VOXEL)).all(dim=1)
             selected[piece] = True
             return selected
     raise ValueError("Nessuna sporgenza adatta trovata.")
