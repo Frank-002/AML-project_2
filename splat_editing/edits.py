@@ -295,14 +295,17 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     depth = ndimage.distance_transform_edt(filled) * spacing - contact  # distanza dal contorno, positiva all'interno
     inside = depth >= -margin
     # Un contorno aperto non si riempie e resta quasi senza area: rispetto all'inviluppo convesso vale vicino a 0.
-    # Le sezioni a L o a T dei mattoncini sono piene ma restano sotto 1 per gli angoli, quindi il limite è basso.
+    # Le sezioni a L, T o H dei mattoncini sono piene ma restano molto sotto 1 per gli angoli, quindi il limite è basso.
     try:
         solid = (depth >= 0).sum() * spacing**2 / ConvexHull(footprint.cpu().numpy()).volume  # in 2D volume è l'area
     except (QhullError, ValueError):
         solid = 0.0
-    if solid < 0.5:
+    if solid < 0.25:
         warnings.warn(f"Il taglio non è una sezione piena (pienezza {solid:.2f}): il coperchio può non chiudere il buco.")
-    sections = ndimage.label(depth >= 0)[1]
+    # Si contano solo le sezioni vere: una gaussiana isolata vicino al taglio lascia un puntino, che non conta.
+    parts, count = ndimage.label(depth >= 0)
+    areas = np.bincount(parts.ravel())[1:]
+    sections = int((areas >= 0.05 * areas.sum()).sum()) if count else 0
     if sections > 1:
         warnings.warn(f"Il taglio è diviso in {sections} sezioni separate: il coperchio non può chiuderle insieme.")
     grid = grid[torch.as_tensor(inside.ravel(), device=xyz.device)]
