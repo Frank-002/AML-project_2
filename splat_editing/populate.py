@@ -120,8 +120,8 @@ def find_places(clean, seed, kinds=KINDS):
     for kind, zones in places.items():
         print(f"{kind}: {sum(map(len, zones))} posti in {len(zones)} zone", flush=True)
         if not zones:
-            raise ValueError(f"Nessun posto trovato per {kind}.")
-    return places
+            print(f"ATTENZIONE: nessun posto trovato per {kind}, questo tipo si salta.", flush=True)
+    return {kind: zones for kind, zones in places.items() if zones}
 
 
 def random_defect(kind, clean, places, params, rng, turn):
@@ -185,7 +185,7 @@ def populate(obj, count, views, seed=0):
     output = DATA_ROOT / "synthetic_random" / obj
     scene = Scene(obj)
     places = find_places(scene.clean, seed)
-    for kind in KINDS:
+    for kind in places:  # i tipi senza posti sono già stati saltati
         for i in range(count):
             name = f"{kind.lower()}_s{seed}_{i:04d}"
             if any((output / "test" / kind).glob(f"{name}_view_*.png")):

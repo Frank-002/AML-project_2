@@ -261,6 +261,9 @@ def show_defects(obj="02Unicorn", kinds=("Missing",), count=5, seed=0):
     places = populate.find_places(clean, seed)
     toys = {}
     for kind in kinds:
+        if kind not in places:
+            print(f"{kind}: no places on {obj}, skipped")
+            continue
         for i in range(count):
             defect = populate.make_defect(kind, i, seed, clean, places, params)
             if defect is None:

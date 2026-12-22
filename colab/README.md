@@ -35,6 +35,7 @@ The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11
 | 18 | Generator: random stains, burrs and missing parts, saved on Drive | ✅ after Cell 11b | if needed |
 | 19 | Show the saved pictures: healthy, defect, mask | after Cell 18 | after Cell 18 |
 | 20 | Show the same defects in 3D, each with its own sliders | after Cell 18 | after Cell 18 |
+| 21 | Dataset for Unicorn, Mallard, Owl and Cat: trains the missing toys, makes their finer splat, runs the generator (`N = 8` → up to 480 pictures) | ✅ | continues |
 
 Cell 18 runs `python -m splat_editing.populate -c 02Unicorn -n 5 --seed 1` and saves to `MAD-Sim_3dgs/synthetic_random/02Unicorn/`: `test/` (defects), `reference/` (same views, healthy) and `ground_truth/` (masks). The same seed always chooses the same defects.
 
