@@ -291,7 +291,13 @@ def apply_missing_capped(splat, selected, spacing=0.003, contact=0.01, thickness
     grid_v = torch.arange(low2[1].item(), high2[1].item() + spacing, spacing, device=xyz.device, dtype=xyz.dtype)
     grid = torch.cartesian_prod(grid_u, grid_v)
     near = torch.cat([torch.cdist(chunk, footprint).min(dim=1).values <= contact for chunk in grid.split(1024)])
-    filled = ndimage.binary_fill_holes(near.reshape(len(grid_u), len(grid_v)).cpu().numpy())
+    # Il contorno si liscia prima di riempirlo: le piccole tacche lascerebbero fessure fra coperchio e parete.
+    # Si aggiunge un bordo vuoto, altrimenti la chiusura mangerebbe il contorno vicino ai lati della griglia.
+    radius = round(contact / spacing)
+    y, x = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+    outline = np.pad(near.reshape(len(grid_u), len(grid_v)).cpu().numpy(), radius)
+    outline = ndimage.binary_closing(outline, structure=x * x + y * y <= radius * radius)[radius:-radius, radius:-radius]
+    filled = ndimage.binary_fill_holes(outline)
     depth = ndimage.distance_transform_edt(filled) * spacing - contact  # distanza dal contorno, positiva all'interno
     inside = depth >= -margin
     # Un contorno aperto non si riempie e resta quasi senza area: rispetto all'inviluppo convesso vale vicino a 0.

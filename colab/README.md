@@ -5,7 +5,7 @@ How to run [Frank-002/AML-project_2](https://github.com/Frank-002/AML-project_2)
 - **Notebook:** [`splatpose_colab.ipynb`](splatpose_colab.ipynb). Upload it to Colab with **File → Upload notebook**.
 - **Tested:** Colab Pro, Python 3.13. Full run (setup, training, scoring) on an L4 on 2026-12-16; an earlier version on a T4 on 2026-11-23 with PyTorch 2.14.1+cu130.
 
-The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11.8. Colab has much newer software, so **five small fixes** are needed (see [Changes to the team code](#changes-to-the-team-code)). The notebook applies them automatically.
+The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11.8. Colab has much newer software, so **five small fixes** are needed (see [Colab fixes](#5-colab-fixes)). The notebook applies them automatically.
 
 ---
 
@@ -13,29 +13,31 @@ The team code was written for Windows 11, Python 3.10, PyTorch 2.0.1 and CUDA 11
 
 1. **Runtime → Change runtime type → L4 GPU** (recommended; T4 and A100 also work). Then click **Save**, then **Connect**.
 2. Make sure you have about **4 GB free in Google Drive**. Everything is stored in `MyDrive/AML-project_2`, so it survives disconnects.
-3. Run the cells **one at a time, top to bottom**, with ▶ or Shift + Enter. Every cell skips work that's already done, so running a cell twice is safe.
+3. Run the cells **one at a time, top to bottom**, with the run button or Shift + Enter. Every cell skips work that's already done, so running a cell twice is safe.
 
 ## 2. The cells
 
 | Cell | What it does | First time | Each new session |
 |---|---|---|---|
-| 1 | Mount Google Drive | ✅ | ✅ |
-| 2 | Clone the team repo into Drive, or update it with `git pull` | clone | ✅ |
-| 3 | Download the model checkpoints (LoFTR, EfficientNet-B4), about 200 MB | ✅ | skipped |
-| 4 | Apply the Colab fixes, then build the two CUDA extensions (~5 min) | ✅ | ✅ |
-| 5 | Install the Python libraries | ✅ | ✅ |
-| 6 | Session setting (`torch.load`) + check: GPU, extensions, LoFTR import | ✅ | ✅ |
-| 7 | Download and unzip MAD-Sim (~1 GB) | ✅ | skipped |
-| 8 | Convert MAD-Sim to the 3DGS format → `MAD-Sim_3dgs/` (~10–20 min) | ✅ | skipped |
-| 9 | Run SplatPose (`run_baseline.py`). Set `CLASSES` and `SEEDS` at the top | ✅ | continues |
+| 1 | Mount Google Drive | yes | yes |
+| 2 | Clone the team repo into Drive, or update it with `git pull` | clone | yes |
+| 3 | Download the model checkpoints (LoFTR, EfficientNet-B4), about 200 MB | yes | skipped |
+| 4 | Apply the Colab fixes, then build the two CUDA extensions (~5 min) | yes | yes |
+| 5 | Install the Python libraries | yes | yes |
+| 6 | Session setting (`torch.load`) + check: GPU, extensions, LoFTR import | yes | yes |
+| 7 | Download and unzip MAD-Sim (~1 GB) | yes | skipped |
+| 8 | Convert MAD-Sim to the 3DGS format → `MAD-Sim_3dgs/` (~10–20 min) | yes | skipped |
+| 9 | Run SplatPose (`run_baseline.py`). Set `CLASSES` and `SEEDS` at the top | yes | continues |
 | 10 | Show the end of the newest log (when Cell 9 fails) | if needed | if needed |
 | 11 | Show the results table | at the end | at the end |
-| 11b | Make the finer 3D model of Unicorn (only small Gaussians) | ✅ after Cell 9 | skipped |
+| 11b | Make the finer 3D model of Unicorn (only small Gaussians) | after Cell 9 | skipped |
 | 12–17 | Optional: make one stain, missing part or burr by hand and look at it in 3D | repeat freely | repeat freely |
-| 18 | Generator: random stains, burrs and missing parts, saved on Drive | ✅ after Cell 11b | if needed |
-| 19 | Show the saved pictures: healthy, defect, mask | after Cell 18 | after Cell 18 |
-| 20 | Show the same defects in 3D, each with its own sliders | after Cell 18 | after Cell 18 |
-| 21 | Dataset for Unicorn, Mallard, Owl and Cat: trains the missing toys, makes their finer splat, runs the generator (`N = 8` → up to 480 pictures) | ✅ | continues |
+| 18 | Generator: random stains, burrs and missing parts, saved on Drive | after Cell 11b | if needed |
+| 19 | Show the saved pictures of one toy (`TOY`): healthy, defect, mask | after Cell 18 or 21 | after Cell 18 or 21 |
+| 20 | Show the same defects in 3D, each with its own sliders | after Cell 18 or 21 | after Cell 18 or 21 |
+| 21a | Delete the generated dataset, to start again from empty (the trained splats are kept) | only on purpose | only on purpose |
+| 21 | Dataset for Unicorn, Mallard, Owl and Cat: trains the missing toys, makes their finer splat, runs the generator (`N = 9` → up to 540 pictures) | yes | continues |
+| 22–23 | Optional checks of the missing parts: how many cuts can be closed, and pictures of the cuts | if needed | if needed |
 
 Cell 18 runs `python -m splat_editing.populate -c 02Unicorn -n 5 --seed 1` and saves to `MAD-Sim_3dgs/synthetic_random/02Unicorn/`: `test/` (defects), `reference/` (same views, healthy) and `ground_truth/` (masks). The same seed always chooses the same defects.
 
@@ -64,59 +66,45 @@ Cell 18 runs `python -m splat_editing.populate -c 02Unicorn -n 5 --seed 1` and s
 
 No paths need to be changed: `project_paths.py` finds everything relative to the repo folder.
 
-**Note on Cell 8:** it checks for the **last** toy (`MAD-Sim_3dgs/20Puppy/transforms_test.json`), not just the folder. If a previous conversion stopped halfway, the half-made folder is deleted and the conversion runs again.
+Cell 8 checks for the **last** toy (`MAD-Sim_3dgs/20Puppy/transforms_test.json`), not just the folder. If a previous conversion stopped halfway, the half-made folder is deleted and the conversion runs again.
 
-## 5. Changes to the team code
+## 5. Colab fixes
 
-The notebook makes these changes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes changes 2, 3 and 5 before each `git pull`, so updating never conflicts, and applies them again right after. Cell 4 applies change 1 and builds the CUDA extensions.
+The notebook makes these fixes **only in the Colab copy on Drive**. Don't commit them from Colab. Cell 2 undoes fixes 2, 3 and 5 before each `git pull`, so updating never conflicts, and applies them again right after. Cell 4 applies fix 1 and builds the CUDA extensions.
 
-### Change 1: `#include <cstdint>` in the rasterizer
+### Colab fix 1: `#include <cstdint>` in the rasterizer
 
-- **File:** `submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h`, line 1 (added)
-- **Error without it:** the build of `diff_gaussian_rasterization` fails ("Failed to build installable wheels").
-- **Why:** the newer C++ compiler on Colab no longer includes `<cstdint>` automatically, and the file uses types like `uint32_t`.
-- **Command (Cell 4):**
-  ```
-  grep -q 'include <cstdint>' .../rasterizer_impl.h || sed -i '1i #include <cstdint>' .../rasterizer_impl.h
-  ```
+Without it, the build of `diff_gaussian_rasterization` fails ("Failed to build installable wheels"): the newer C++ compiler on Colab no longer includes `<cstdint>` automatically, and the file uses types like `uint32_t`. Cell 4 adds the line at the top of `submodules/diff-gaussian-rasterization/cuda_rasterizer/rasterizer_impl.h`, once:
+```
+grep -q 'include <cstdint>' .../rasterizer_impl.h || sed -i '1i #include <cstdint>' .../rasterizer_impl.h
+```
 
-### Change 2: kornia import
+### Colab fix 2: kornia import
 
-- **File:** `PAD_utils/utils/fine_matching.py`, line 6
-- **Before:** `from kornia.utils.grid import create_meshgrid`
-- **After:** `from kornia.utils import create_meshgrid`
-- **Error without it:** `ModuleNotFoundError: No module named 'kornia.utils.grid'`
-- **Why:** new kornia versions moved the `grid` module. `kornia.utils` has `create_meshgrid` in old **and** new versions. `PAD_utils/utils/supervision.py` already imports it this way.
+New kornia versions moved the `grid` module, so line 6 of `PAD_utils/utils/fine_matching.py`, `from kornia.utils.grid import create_meshgrid`, fails with `ModuleNotFoundError: No module named 'kornia.utils.grid'`. Cell 2 changes it to `from kornia.utils import create_meshgrid`, which works in old and new versions. `PAD_utils/utils/supervision.py` already imports it this way.
 
-### Change 3: defect masks back to 0/1
+### Colab fix 3: defect masks back to 0/1
 
-- **File:** `train_and_render.py`, one line added after line 252 (`gt_mask = np.concatenate(...)`):
-  ```python
-  gt_mask = (gt_mask > 0).astype(np.uint8)  # Colab fix: masks back to 0/1
-  ```
-- **Error without it:** the run reaches the evaluation and then fails with `ValueError: y_true takes value in {0, 255} and pos_label is not specified` in `precision_recall_curve`.
-- **Why:** the masks are loaded as 0/1 floats and resized with `transforms.ToPILImage()`. New torchvision converts float images to 8-bit by multiplying by 255, so sklearn receives {0, 255}. Old torchvision kept 0/1.
+The masks are loaded as 0/1 floats and resized with `transforms.ToPILImage()`. New torchvision converts float images to 8-bit by multiplying by 255, so sklearn receives {0, 255} and the run fails at the evaluation with `ValueError: y_true takes value in {0, 255} and pos_label is not specified` in `precision_recall_curve`. Old torchvision kept 0/1. Cell 2 adds one line to `train_and_render.py`, after line 252 (`gt_mask = np.concatenate(...)`):
+```python
+gt_mask = (gt_mask > 0).astype(np.uint8)  # Colab fix: masks back to 0/1
+```
 
-### Change 4: `torch.load` setting (no file changed)
+### Colab fix 4: `torch.load` setting (no file changed)
 
-- **Where:** environment variable, set in Cell 6
-  ```python
-  os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
-  ```
-- **Why:** since PyTorch 2.6, `torch.load` loads only plain weights by default (`weights_only=True`), as a security measure. The code loads checkpoints with `torch.load(...)` in `utils_pose_est.py`, `coarse_pose.py`, `models/backbones/efficientnet/utils.py` and `gaussian_splatting/train.py`. This setting restores the PyTorch 2.0 behaviour. The checkpoints come from the official LoFTR/OmniposeAD and EfficientNet sources.
-- **Note:** we set this before every run, so we haven't tested whether the run fails without it.
+Since PyTorch 2.6, `torch.load` loads only plain weights by default (`weights_only=True`), as a security measure. The code loads checkpoints with `torch.load(...)` in `utils_pose_est.py`, `coarse_pose.py`, `models/backbones/efficientnet/utils.py` and `gaussian_splatting/train.py`. Cell 6 restores the PyTorch 2.0 behaviour with an environment variable; the checkpoints come from the official LoFTR/OmniposeAD and EfficientNet sources:
+```python
+os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = "1"
+```
+We set this before every run, so we haven't tested whether the run fails without it.
 
-### Change 5: training images as unsigned bytes
+### Colab fix 5: training images as unsigned bytes
 
-- **File:** `gaussian_splatting/scene/dataset_readers.py`, line 210
-- **Before:** `np.array(arr*255.0, dtype=np.byte)`
-- **After:** `np.array(arr*255.0, dtype=np.uint8)`
-- **Error without it:** training stops while loading the images with `TypeError: Cannot handle this data type: (1, 1, 3), |i1`. Runs whose splat is already trained skip this step, so they don't show the error.
-- **Why:** newer Pillow versions reject signed bytes for RGB images. On the 210 Unicorn training images, both versions give identical pixels.
+Newer Pillow versions reject signed bytes for RGB images, so training stops while loading the images with `TypeError: Cannot handle this data type: (1, 1, 3), |i1`. Runs whose splat is already trained skip this step, so they don't show the error. Cell 2 changes line 210 of `gaussian_splatting/scene/dataset_readers.py` from `np.array(arr*255.0, dtype=np.byte)` to `np.array(arr*255.0, dtype=np.uint8)`. On the 210 Unicorn training images, both give identical pixels.
 
-### Suggested permanent fixes for the repository
+### Making them permanent
 
-Changes 2, 3 and 5 also work with the old versions, so they could be committed to the team repo. Adding `loguru` to `requirements_2.txt` would complete the list. Change 1 is in a submodule (the official 3DGS rasterizer), so it's better kept as a Colab step.
+Fixes 2, 3 and 5 also work with the old versions, so they could be committed to the team repo. Adding `loguru` to `requirements_2.txt` would complete the list. Fix 1 is in a submodule (the official 3DGS rasterizer), so it's better kept as a Colab step.
 
 ## 6. Running experiments (Cell 9)
 
@@ -145,13 +133,13 @@ SEEDS = "0 1"                  # e.g. "0 1 2 3 4"; finished seeds are skipped
 |---|---|---|
 | Colab "Failed to assign a backend" / T4 not available | No free GPUs | Try again later, or pick another GPU type |
 | `CUDA_HOME not set`, `nvidia-smi: command not found` | CPU runtime | Runtime → Change runtime type → GPU |
-| `Failed to build diff_gaussian_rasterization` | Missing `<cstdint>` | Change 1 |
+| `Failed to build diff_gaussian_rasterization` | Missing `<cstdint>` | Colab fix 1 |
 | `No module named 'simple_knn'` after a combined install | pip installs nothing if one package fails | Install `simple-knn` in a separate command |
-| `No module named 'kornia.utils.grid'` | New kornia | Change 2 |
+| `No module named 'kornia.utils.grid'` | New kornia | Colab fix 2 |
 | `No module named 'loguru'` | Not in the requirements | `pip install loguru` (Cell 5) |
 | Cell 8 does nothing; `MAD-Sim_3dgs/02Unicorn` is missing | A half-made `MAD-Sim_3dgs` folder fooled the folder check | The new Cell 8 checks the last toy; or `rm -rf MAD-Sim_3dgs` and run it again |
-| `y_true takes value in {0, 255}` | New torchvision scales the masks | Change 3 |
-| `Cannot handle this data type: (1, 1, 3), \|i1` | New Pillow rejects signed bytes | Change 5 |
+| `y_true takes value in {0, 255}` | New torchvision scales the masks | Colab fix 3 |
+| `Cannot handle this data type: (1, 1, 3), \|i1` | New Pillow rejects signed bytes | Colab fix 5 |
 
 ## 8. Results
 
