@@ -8,22 +8,22 @@ mask.png e anomaly_map.npy (224x224), più scores.csv con tipo ed etichetta. Son
 consegna chiede di usare: le immagini reali, i riferimenti stimati da SplatPose e le mappe con cui confrontarsi.
 La cartella è quella indicata in results/baseline_results.csv (scritto da run_baseline.py).
 
-Dataset sintetico (scan_synthetic, SyntheticPairs)
---------------------------------------------------
-Il formato è quello scritto da splat_editing/generate.py in MAD-Sim_3dgs/synthetic_finer/<oggetto>/:
-    train/good/view_<NNN>.png                  rendering sano dello splat fine, vista di training NNN
-    test/<Tipo>/<variante>_view_<NNN>.png      rendering con il difetto
-    ground_truth/<Tipo>/<variante>_view_<NNN>_mask.png
-scan_synthetic lo traduce in un manifest (manifest.csv nella stessa cartella), una riga per immagine, con i
-percorsi relativi alla cartella dell'oggetto. Se la parte 2 produce altri file (per esempio riferimenti resi
-con lo splat della baseline, vedi render_references.py) basta aggiungere una colonna al manifest.
-Per ogni vista c'è anche una riga "good" senza difetto: diventa un esempio negativo con maschera vuota.
+Dataset sintetico (load_manifest, SyntheticPairs)
+-------------------------------------------------
+Il formato è quello scritto da splat_editing/populate.py in MAD-Sim_3dgs/synthetic_random/<oggetto>/:
+    test/<Tipo>/<nome>_view_<NNN>.png              rendering con il difetto
+    reference/<Tipo>/<nome>_view_<NNN>.png         pezzo sano, stessa vista
+    ground_truth/<Tipo>/<nome>_view_<NNN>_mask.png
+con <nome> = <tipo>_s<seed>_<numero> e NNN = posizione della vista in transforms_train.json.
+load_manifest legge le cartelle e restituisce una riga per immagine, più una riga "good" per ogni vista: è un
+esempio senza difetto, con maschera vuota. L'elenco si rifà a ogni chiamata e non si scrive niente su disco,
+perché la cartella è condivisa e il suo contenuto cambia.
 
 Da dove vengono immagine e riferimento (le scelte che decidono il trasferimento al test set reale)
 ---------------------------------------------------------------------------------------------------
 Al test l'immagine è un rendering Blender di MAD-Sim e il riferimento è lo splat della baseline a una posa
 stimata, con piccoli errori: immagine e riferimento differiscono in molti punti anche senza difetti. Nel
-sintetico di generate.py, invece, immagine difettosa e riferimento vengono dallo stesso splat e dalla stessa
+sintetico, invece, immagine difettosa e riferimento vengono dallo stesso splat e dalla stessa
 posa esatta: differiscono solo nel difetto. Una testa two-stream addestrata così impara "ogni differenza è un
 difetto", cioè la regola di SplatPose. Per questo:
 
@@ -46,7 +46,6 @@ import csv
 from dataclasses import dataclass
 import json
 import math
-import os
 from pathlib import Path
 import random
 import re
@@ -64,19 +63,14 @@ from .backbone import IMAGENET_MEAN, IMAGENET_STD, INPUT_SIZE
 OBJECTS = ("02Unicorn", "03Mallard", "07Owl", "16Cat")
 CATEGORIES = ("Stains", "Burrs", "Missing")
 DATA_ROOT = Path(project_path("MAD-Sim_3dgs"))
-SYNTHETIC_ROOT = DATA_ROOT / "synthetic_finer"
+SYNTHETIC_ROOT = DATA_ROOT / "synthetic_random"
 BASELINE_CSV = Path(project_path("results", "baseline_results.csv"))
-MANIFEST = "manifest.csv"
-MANIFEST_COLUMNS = ("object", "category", "variant", "view", "split", "image", "mask", "clean_render",
-                    "real_image", "baseline_render")
-# generate.py chiama i campioni <variante>_view_<vista>, con la vista su tre cifre (come check_masks.py).
-VIEW_PATTERN = re.compile(r"^(?P<variant>.+)_view_(?P<view>\d{3})$")
+VAL_SEED = 100  # seed di populate.py riservato alla validazione, uguale per tutti gli oggetti
+NAME_PATTERN = re.compile(r"^(?P<variant>[a-z]+_s(?P<seed>\d+)_\d+)_view_(?P<view>\d{3})$")
 WHITE = (255, 255, 255)
 
 
-# ---------------------------------------------------------------------------
 # Conversione delle immagini nel formato del backbone
-# ---------------------------------------------------------------------------
 
 def load_rgb(path):
     """Immagine RGB; un PNG con canale alfa viene composto su sfondo bianco, come nel training di 3DGS (-w)."""
@@ -107,9 +101,7 @@ def resize_mask(mask):
     return torch.from_numpy((np.asarray(resized) > 127).astype(np.uint8))
 
 
-# ---------------------------------------------------------------------------
 # Test set di MAD-Sim: le valutazioni esportate da SplatPose
-# ---------------------------------------------------------------------------
 
 def find_evaluation_dir(obj, seed=0, csv_path=BASELINE_CSV):
     """Cartella evaluation_* ufficiale della baseline di SplatPose per un oggetto e un seed.
@@ -174,9 +166,7 @@ class MadSimTest(Dataset):
                 "index": index}
 
 
-# ---------------------------------------------------------------------------
-# Dataset sintetico: manifest
-# ---------------------------------------------------------------------------
+# Dataset sintetico: elenco delle immagini
 
 def real_image_paths(data_dir):
     """Per ogni vista di training, il percorso della vera immagine (MAD-Sim_3dgs/<oggetto>/transforms_train.json).
@@ -196,107 +186,87 @@ def real_image_paths(data_dir):
 
 
 def scan_synthetic(object_dir, data_dir=None):
-    """Righe del manifest per una cartella nel formato di generate.py (senza la colonna split).
+    """Elenco delle immagini di un oggetto (per esempio MAD-Sim_3dgs/synthetic_random/02Unicorn), senza split.
 
-    object_dir: per esempio MAD-Sim_3dgs/synthetic_finer/02Unicorn.
-    data_dir: dati 3DGS dell'oggetto (MAD-Sim_3dgs/<oggetto>), per trovare le immagini di training reali.
-    I percorsi sono relativi a object_dir, con "/" come separatore: il manifest vale su Windows, Linux e Colab.
+    data_dir: dati 3DGS dell'oggetto (default MAD-Sim_3dgs/<oggetto>), da cui si prendono le immagini reali.
     """
     object_dir = Path(object_dir)
     obj = object_dir.name
-    data_dir = DATA_ROOT / obj if data_dir is None else Path(data_dir)
-    relative = lambda path: Path(path).relative_to(object_dir).as_posix()
+    real = real_image_paths(DATA_ROOT / obj if data_dir is None else data_dir)
+    baseline = sorted((object_dir / "reference_baseline").glob("view_*.png"))  # facoltativi
 
-    clean = {}
-    for path in sorted((object_dir / "train" / "good").glob("view_*.png")):
-        clean[int(path.stem.split("_")[1])] = path
-    if not clean:
-        raise FileNotFoundError(f"Nessun rendering sano in {object_dir / 'train' / 'good'}")
-    real = real_image_paths(data_dir)
-    baseline = {int(p.stem.split("_")[1]): p for p in sorted((object_dir / "reference_baseline").glob("view_*.png"))
-                if re.fullmatch(r"view_\d{3}", p.stem)}
+    def make_row(category, variant, seed, view, image, mask, reference):
+        return {"object": obj, "category": category, "variant": variant, "seed": seed, "view": view,
+                "image": str(image), "mask": str(mask), "clean_render": str(reference),
+                "real_image": str(real.get(view, "")),
+                "baseline_render": ";".join(str(p) for p in baseline if p.name.startswith(f"view_{view:03d}"))}
 
-    def common(view):
-        # Percorso della vera immagine: relativo a object_dir se possibile, altrimenti assoluto.
-        real_path = ""
-        if view in real:
-            try:
-                real_path = os.path.relpath(real[view], object_dir).replace(os.sep, "/")
-            except ValueError:  # Windows, dischi diversi: nessun percorso relativo possibile
-                real_path = str(real[view])
-        perturbed = sorted((object_dir / "reference_baseline").glob(f"view_{view:03d}_p*.png"))
-        baseline_paths = ([relative(baseline[view])] if view in baseline else []) + [relative(p) for p in perturbed]
-        return {"object": obj, "view": view, "clean_render": relative(clean[view]), "real_image": real_path,
-                "baseline_render": ";".join(baseline_paths)}
-
-    rows = []
-    for image in sorted((object_dir / "test").glob("*/*.png")):
-        match = VIEW_PATTERN.match(image.stem)
-        if match is None:
-            continue
-        category, view = image.parent.name, int(match["view"])
-        mask = object_dir / "ground_truth" / category / f"{image.stem}_mask.png"
-        if not mask.is_file() or view not in clean:
-            print(f"attenzione: {image} senza maschera o senza rendering sano della vista {view}, ignorata")
-            continue
-        rows.append({**common(view), "category": category, "variant": match["variant"],
-                     "image": relative(image), "mask": relative(mask)})
-    for view in sorted(clean):
-        rows.append({**common(view), "category": "good", "variant": f"good_{view:03d}",
-                     "image": relative(clean[view]), "mask": ""})
+    rows, healthy, skipped = [], {}, []
+    for category in CATEGORIES:
+        for image in sorted((object_dir / "test" / category).glob("*.png")):
+            match = NAME_PATTERN.match(image.stem)
+            reference = object_dir / "reference" / category / image.name
+            mask = object_dir / "ground_truth" / category / f"{image.stem}_mask.png"
+            if match is None or not reference.is_file() or not mask.is_file():
+                skipped.append(image.name)
+                continue
+            view = int(match["view"])
+            rows.append(make_row(category, match["variant"], int(match["seed"]), view, image, mask, reference))
+            healthy.setdefault(view, reference)  # la stessa vista torna in più difetti: il sano si tiene una volta
+    if skipped:
+        print(f"attenzione: {obj}, {len(skipped)} immagini ignorate (nome diverso dal previsto, oppure senza "
+              f"riferimento o maschera), per esempio {skipped[0]}")
+    if not rows:
+        raise FileNotFoundError(f"Nessun difetto sintetico in {object_dir / 'test'}")
+    for view, reference in sorted(healthy.items()):
+        rows.append(make_row("good", f"good_{view:03d}", None, view, reference, "", reference))
     return rows
+
+
+def split_by_name(names, val_fraction, rng):
+    """Sceglie a caso i nomi da mettere in validazione; se ce n'è uno solo resta in addestramento."""
+    names = sorted(names)
+    rng.shuffle(names)
+    if len(names) < 2 or val_fraction <= 0:
+        return set()
+    return set(names[:min(max(1, round(val_fraction * len(names))), len(names) - 1)])
 
 
 def assign_splits(rows, val_fraction=0.2, seed=0):
-    """Divide le righe in train e val per variante, così tutte le viste di uno stesso difetto stanno insieme.
+    """Scrive in ogni riga split = "train" o "val". Tutte le viste di uno stesso difetto stanno insieme.
 
-    Le viste di un difetto sono quasi duplicati: dividerle fra train e val gonfierebbe la validazione. La
-    divisione è stratificata per tipo; un tipo con una sola variante resta tutto in train. Le righe good si
-    dividono per vista.
+    Per ogni tipo, i difetti generati con VAL_SEED vanno in validazione e quelli degli altri seed in addestramento.
+    Se manca uno dei due gruppi si dividono i nomi a caso, con un avviso. Le viste sane, che non hanno un seed, si
+    dividono sempre a caso. val_fraction e seed contano solo per le divisioni a caso.
     """
     rng = random.Random(seed)
-    groups = {}
-    for row in rows:
-        groups.setdefault(row["category"], {}).setdefault(row["variant"], []).append(row)
-    for category in sorted(groups):
-        variants = sorted(groups[category])
-        rng.shuffle(variants)
-        n_val = 0
-        if len(variants) > 1 and val_fraction > 0:
-            n_val = min(max(1, round(val_fraction * len(variants))), len(variants) - 1)
-        val = set(variants[:n_val])
-        for variant, members in groups[category].items():
-            for row in members:
-                row["split"] = "val" if variant in val else "train"
+    by_name = []
+    for category in sorted({row["category"] for row in rows}):
+        members = [row for row in rows if row["category"] == category]
+        val = {row["variant"] for row in members if row["seed"] == VAL_SEED}
+        names = {row["variant"] for row in members}
+        if not val or val == names:
+            val = split_by_name(names, val_fraction, rng)
+            if category != "good":
+                by_name.append(category)
+        for row in members:
+            row["split"] = "val" if row["variant"] in val else "train"
+    if by_name:
+        message = (f"attenzione: {rows[0]['object']}, {', '.join(by_name)}: servono difetti sia con seed {VAL_SEED} "
+                   "(validazione) sia con altri seed (addestramento). Ne manca uno, quindi divido per nome.")
+        if "Missing" in by_name:
+            message += " Lo stesso pezzo Missing può trovarsi sia in addestramento sia in validazione."
+        print(message + " Va bene per una prova, non per i risultati finali.")
     return rows
 
 
-def write_manifest(object_dir, rows):
-    path = Path(object_dir) / MANIFEST
-    with open(path, "w", newline="", encoding="utf-8") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(MANIFEST_COLUMNS))
-        writer.writeheader()
-        for row in rows:
-            writer.writerow({key: row.get(key, "") for key in MANIFEST_COLUMNS})
-    return path
-
-
-def load_manifest(object_dir, rebuild=False, val_fraction=0.2, seed=0, data_dir=None):
-    """Righe del manifest di un oggetto; lo crea se manca (o se rebuild=True). I percorsi diventano assoluti."""
-    object_dir = Path(object_dir)
-    path = object_dir / MANIFEST
-    if rebuild or not path.is_file():
-        write_manifest(object_dir, assign_splits(scan_synthetic(object_dir, data_dir), val_fraction, seed))
-    with open(path, newline="", encoding="utf-8") as handle:
-        rows = list(csv.DictReader(handle))
-    for row in rows:
-        row["view"] = int(row["view"])
-        row["root"] = str(object_dir)
-    return rows
+def load_manifest(object_dir, val_fraction=0.2, seed=0, data_dir=None):
+    """Righe di un oggetto con la divisione train/val: è l'elenco da passare a SyntheticPairs."""
+    return assign_splits(scan_synthetic(object_dir, data_dir), val_fraction, seed)
 
 
 def summarize_manifest(rows):
-    """Conteggi per tipo e split, per controllare il manifest a colpo d'occhio."""
+    """Conteggi per tipo e split, per controllare i dati a colpo d'occhio."""
     counts = {}
     for row in rows:
         key = (row["object"], row["category"], row["split"])
@@ -304,9 +274,7 @@ def summarize_manifest(rows):
     return counts
 
 
-# ---------------------------------------------------------------------------
 # Dataset sintetico: coppie (immagine, riferimento, maschera) con augmentation
-# ---------------------------------------------------------------------------
 
 @dataclass
 class Augmentation:
@@ -359,7 +327,7 @@ class SyntheticPairs(Dataset):
 
     rows: righe di load_manifest (anche di più oggetti), già filtrate per split.
     image_source: "render" o "composite" (vedi la docstring del modulo).
-    reference_column: colonna del manifest da cui prendere il riferimento ("clean_render" o "baseline_render";
+    reference_column: colonna da cui prendere il riferimento ("clean_render" o "baseline_render";
         se la cella contiene più percorsi separati da ";" se ne sceglie uno a caso).
     categories: tipi di difetto da usare (None = tutti); max_positives: numero massimo di immagini difettose,
         scelte a caso con `seed` (per la curva "quante immagini servono").
@@ -411,9 +379,7 @@ class SyntheticPairs(Dataset):
 
     @staticmethod
     def _path(row, column, rng):
-        options = [p for p in row[column].split(";") if p]
-        path = Path(rng.choice(options))
-        return path if path.is_absolute() else Path(row["root"]) / path
+        return Path(rng.choice(row[column].split(";")))
 
     def _inspected(self, row, rng):
         """Immagine ispezionata alla risoluzione nativa e maschera (PIL), secondo image_source."""
@@ -507,26 +473,25 @@ def seed_worker(worker_id):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Crea o ricrea i manifest del dataset sintetico e ne stampa i conteggi.")
+    parser = argparse.ArgumentParser(description="Conta i difetti sintetici e mostra come sono divisi.")
     parser.add_argument("-c", "--objects", nargs="+", default=list(OBJECTS))
     parser.add_argument("--synthetic_root", type=Path, default=SYNTHETIC_ROOT)
-    parser.add_argument("--val_fraction", type=float, default=0.2)
-    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--preview", choices=("render", "composite"), default=None,
-                        help="salva anche preview_<sorgente>.png con alcuni campioni di addestramento")
+                        help="salva in MAD-Sim_3dgs/detector_preview una figura con alcuni esempi di addestramento")
     args = parser.parse_args()
     for obj in args.objects:
-        object_dir = args.synthetic_root / obj
-        if not object_dir.is_dir():
-            print(f"{obj}: {object_dir} non esiste, saltato")
+        if not (args.synthetic_root / obj).is_dir():
+            print(f"{obj}: {args.synthetic_root / obj} non esiste, saltato")
             continue
-        rows = load_manifest(object_dir, rebuild=True, val_fraction=args.val_fraction, seed=args.seed)
-        print(f"{obj}: {len(rows)} righe in {object_dir / MANIFEST}")
-        for (o, category, split), count in sorted(summarize_manifest(rows).items()):
+        rows = load_manifest(args.synthetic_root / obj)
+        print(f"{obj}: {len(rows)} righe")
+        for (_, category, split), count in sorted(summarize_manifest(rows).items()):
             print(f"    {category:8s} {split:5s} {count}")
-        no_real = sum(1 for r in rows if not r["real_image"])
+        no_real = sum(1 for row in rows if not row["real_image"])
         if no_real:
-            print(f"    attenzione: {no_real} righe senza immagine reale (image_source='composite' non userà l'oggetto)")
+            print(f"    attenzione: {no_real} righe senza immagine reale, si può usare solo --image_source render")
         if args.preview:
-            dataset = SyntheticPairs([r for r in rows if r["split"] == "train"], image_source=args.preview)
-            print(f"    anteprima: {preview(dataset, object_dir / f'preview_{args.preview}.png')}")
+            dataset = SyntheticPairs([row for row in rows if row["split"] == "train"], image_source=args.preview)
+            folder = DATA_ROOT / "detector_preview"
+            folder.mkdir(parents=True, exist_ok=True)
+            print(f"    figura: {preview(dataset, folder / f'{obj}_{args.preview}.png')}")
